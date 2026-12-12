@@ -1,0 +1,50 @@
+{
+  "light_corvette": {
+    "id": "light_corvette",
+    "name": "Light Corvette",
+    "maxHp": 90,
+    "speed": 135,
+    "radius": 11,
+    "range": 135,
+    "damage": 10,
+    "fireCooldownTicks": 30,
+    "shape": "triangle",
+    "isStatic": false
+  },
+  "heavy_cruiser": {
+    "id": "heavy_cruiser",
+    "name": "Heavy Cruiser",
+    "maxHp": 360,
+    "speed": 78,
+    "radius": 18,
+    "range": 215,
+    "damage": 34,
+    "fireCooldownTicks": 45,
+    "shape": "rectangle",
+    "isStatic": false
+  },
+  "dreadnought": {
+    "id": "dreadnought",
+    "name": "Hegemony Dreadnought",
+    "maxHp": 640,
+    "speed": 62,
+    "radius": 24,
+    "range": 235,
+    "damage": 56,
+    "fireCooldownTicks": 50,
+    "shape": "rectangle",
+    "isStatic": false
+  },
+  "defense_turret": {
+    "id": "defense_turret",
+    "name": "Static Defense Turret",
+    "maxHp": 200,
+    "speed": 0,
+    "radius": 15,
+    "range": 210,
+    "damage": 16,
+    "fireCooldownTicks": 36,
+    "shape": "square",
+    "isStatic": true
+  }
+}

@@ -1,0 +1,177 @@
+import { cloneUnits } from './clone';
+import type {
+  BattleInput,
+  BattleRecord,
+  TacticalOutcomeOverride,
+  UnitInstance,
+} from './types';
+
+export function sumFleetPower(units: readonly UnitInstance[]): number {
+  let total = 0;
+  for (const unit of units) {
+    total += unit.power;
+  }
+  return total;
+}
+
+/**
+ * Applies deterministic casualties (`damageBudget` absorbed weakest-first by power asc, id asc),
+ * preserving original unit order among survivors.
+ */
+function applyWeakestFirstDamage(
+  units: readonly UnitInstance[],
+  damageBudget: number,
+): UnitInstance[] {
+  if (units.length === 0 || damageBudget <= 0) {
+    return cloneUnits(units);
+  }
+
+  const sortedByVulnerability = [...units].sort((a, b) => {
+    if (a.power !== b.power) {
+      return a.power - b.power;
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  let remainingDamage = damageBudget;
+  const destroyedIds = new Set<string>();
+
+  for (const unit of sortedByVulnerability) {
+    if (remainingDamage >= unit.power) {
+      destroyedIds.add(unit.id);
+      remainingDamage -= unit.power;
+    }
+  }
+
+  // Ensure winning/surviving side retains at least its strongest unit if damage did not exceed total power.
+  if (destroyedIds.size === units.length) {
+    const strongest = sortedByVulnerability[sortedByVulnerability.length - 1];
+    if (strongest) {
+      destroyedIds.delete(strongest.id);
+    }
+  }
+
+  return cloneUnits(units.filter((unit) => !destroyedIds.has(unit.id)));
+}
+
+/**
+ * Headless deterministic power-comparison battle resolver stub.
+ * Replaces tactical RTS combat until tactical simulation is introduced.
+ */
+export function resolveBattleStub(input: BattleInput): BattleRecord {
+  const attackerUnits = cloneUnits(input.attackerUnits);
+  const injectedUnits = cloneUnits(input.injectedUnits);
+  const defenderUnits = cloneUnits(input.defenderUnits);
+
+  const combinedAttackers = [...attackerUnits, ...injectedUnits];
+  const attackerPower = sumFleetPower(combinedAttackers);
+  const defenderFleetPower = sumFleetPower(defenderUnits);
+  const defenderStaticPower = input.defenderStaticPower;
+  const defenderTotalPower = defenderFleetPower + defenderStaticPower;
+
+  // Ties hold for the fortified defender.
+  const attackerWins = attackerPower > defenderTotalPower;
+
+  if (attackerWins) {
+    const incomingDamage = Math.floor(defenderTotalPower * 0.5);
+    const survivingAttackers = applyWeakestFirstDamage(combinedAttackers, incomingDamage);
+
+    return {
+      turn: input.turn,
+      nodeId: input.nodeId,
+      attackerOwner: input.attackerOwner,
+      defenderOwner: input.defenderOwner,
+      defenderTierBefore: input.defenderTier,
+      attackerUnits,
+      injectedUnits,
+      defenderUnits,
+      attackerPower,
+      defenderFleetPower,
+      defenderStaticPower,
+      defenderTotalPower,
+      winner: input.attackerOwner,
+      survivingAttackers,
+      survivingDefenders: [],
+      ownershipFlipped: input.attackerOwner !== input.defenderOwner,
+    };
+  }
+
+  // Defender holds: static fortifications absorb half their static rating before garrison casualties.
+  const rawAttackerDamage = Math.floor(attackerPower * 0.5);
+  const staticMitigation = Math.floor(defenderStaticPower * 0.5);
+  const fleetDamage = Math.max(0, rawAttackerDamage - staticMitigation);
+  const survivingDefenders =
+    fleetDamage >= defenderFleetPower
+      ? []
+      : applyWeakestFirstDamage(defenderUnits, fleetDamage);
+
+  return {
+    turn: input.turn,
+    nodeId: input.nodeId,
+    attackerOwner: input.attackerOwner,
+    defenderOwner: input.defenderOwner,
+    defenderTierBefore: input.defenderTier,
+    attackerUnits,
+    injectedUnits,
+    defenderUnits,
+    attackerPower,
+    defenderFleetPower,
+    defenderStaticPower,
+    defenderTotalPower,
+    winner: input.defenderOwner,
+    survivingAttackers: [],
+    survivingDefenders,
+    ownershipFlipped: false,
+  };
+}
+
+/**
+ * Resolves a strategic battle using the exact winner and surviving units reported
+ * by a live tactical RTS skirmish.
+ */
+export function resolveBattleWithTacticalOutcome(
+  input: BattleInput,
+  override: TacticalOutcomeOverride,
+): BattleRecord {
+  const attackerUnits = cloneUnits(input.attackerUnits);
+  const injectedUnits = cloneUnits(input.injectedUnits);
+  const defenderUnits = cloneUnits(input.defenderUnits);
+
+  const combinedAttackers = [...attackerUnits, ...injectedUnits];
+  const attackerPower = sumFleetPower(combinedAttackers);
+  const defenderFleetPower = sumFleetPower(defenderUnits);
+  const defenderStaticPower = input.defenderStaticPower;
+  const defenderTotalPower = defenderFleetPower + defenderStaticPower;
+
+  const playerWon = override.winner === 'player';
+  const winner = playerWon ? input.attackerOwner : input.defenderOwner;
+
+  const survivingPlayerSet = new Set(override.survivingPlayerUnitIds);
+  const survivingEnemySet = new Set(override.survivingEnemyUnitIds);
+
+  const survivingAttackers = playerWon
+    ? cloneUnits(combinedAttackers.filter((u) => survivingPlayerSet.has(u.id)))
+    : [];
+  const survivingDefenders = playerWon
+    ? []
+    : cloneUnits(defenderUnits.filter((u) => survivingEnemySet.has(u.id)));
+
+  return {
+    turn: input.turn,
+    nodeId: input.nodeId,
+    attackerOwner: input.attackerOwner,
+    defenderOwner: input.defenderOwner,
+    defenderTierBefore: input.defenderTier,
+    attackerUnits,
+    injectedUnits,
+    defenderUnits,
+    attackerPower,
+    defenderFleetPower,
+    defenderStaticPower,
+    defenderTotalPower,
+    winner,
+    survivingAttackers,
+    survivingDefenders,
+    ownershipFlipped: playerWon && input.attackerOwner !== input.defenderOwner,
+  };
+}

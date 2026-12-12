@@ -1,0 +1,467 @@
+import {
+  STRATEGIC_MAP_HEIGHT,
+  STRATEGIC_MAP_WIDTH,
+  STRATEGIC_NODE_LAYOUT,
+  STRATEGIC_NODE_RADIUS,
+} from '../../data/strategicLayout';
+import type {
+  EligibleInterventionTarget,
+  FactionId,
+  StrategicNodeState,
+  StrategicState,
+} from '../sim/strategic/types';
+
+export type StrategicViewMode = 'present' | 'past_mutable' | 'past_crystallized';
+
+export interface StrategicRenderOverlay {
+  viewMode: StrategicViewMode;
+  presentTurn: number;
+  selectedNodeId: string | null;
+  hoveredNodeId: string | null;
+  eligibleTargets: readonly EligibleInterventionTarget[];
+  flippedNodeIds: ReadonlySet<string>;
+}
+
+const COLORS = {
+  bgPresent: '#0f172a',
+  bgPastMutable: '#0b1526',
+  bgPastCrystallized: '#141124',
+  grid: '#1e293b',
+  edge: '#334155',
+  edgeSelected: '#60a5fa',
+  pendingAttack: '#f59e0b',
+  playerFill: '#1d4ed8',
+  playerStroke: '#93c5fd',
+  neutralFill: '#334155',
+  neutralStroke: '#cbd5e1',
+  minorFill: '#991b1b',
+  minorStroke: '#fca5a5',
+  selectedRing: '#4ade80',
+  hoverRing: 'rgba(226, 232, 240, 0.55)',
+  eligibleRing: '#22d3ee',
+  battleSiteRing: '#f59e0b',
+  flippedRingOuter: '#facc15',
+  flippedRingInner: '#22c55e',
+  textPrimary: '#f8fafc',
+  textSecondary: '#cbd5e1',
+  textMuted: '#94a3b8',
+  pipActive: '#f8fafc',
+  pipInactive: 'rgba(15, 23, 42, 0.65)',
+  badgeBg: '#020617',
+} as const;
+
+function resizeStrategicCanvas(
+  canvas: HTMLCanvasElement,
+): CanvasRenderingContext2D {
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const targetWidth = Math.round(STRATEGIC_MAP_WIDTH * dpr);
+  const targetHeight = Math.round(STRATEGIC_MAP_HEIGHT * dpr);
+
+  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not acquire 2D context for strategic map canvas');
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return ctx;
+}
+
+function drawRegularPolygon(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  sides: number,
+  rotationOffset: number,
+): void {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i += 1) {
+    const angle = rotationOffset + (i * Math.PI * 2) / sides;
+    const px = x + Math.cos(angle) * radius;
+    const py = y + Math.sin(angle) * radius;
+    if (i === 0) {
+      ctx.moveTo(px, py);
+    } else {
+      ctx.lineTo(px, py);
+    }
+  }
+  ctx.closePath();
+}
+
+function drawFactionNodeShape(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  owner: FactionId,
+): void {
+  if (owner === 'player') {
+    drawRegularPolygon(ctx, x, y, radius, 6, -Math.PI / 6);
+    ctx.fillStyle = COLORS.playerFill;
+    ctx.strokeStyle = COLORS.playerStroke;
+  } else if (owner === 'minor') {
+    drawRegularPolygon(ctx, x, y, radius, 8, Math.PI / 8);
+    ctx.fillStyle = COLORS.minorFill;
+    ctx.strokeStyle = COLORS.minorStroke;
+  } else {
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = COLORS.neutralFill;
+    ctx.strokeStyle = COLORS.neutralStroke;
+  }
+  ctx.lineWidth = 2.5;
+  ctx.fill();
+  ctx.stroke();
+}
+
+function drawPillBadge(
+  ctx: CanvasRenderingContext2D,
+  centerX: number,
+  centerY: number,
+  text: string,
+  borderColor: string,
+  textColor: string,
+): void {
+  ctx.save();
+  ctx.font = 'bold 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  const paddingX = 7;
+  const width = Math.ceil(ctx.measureText(text).width) + paddingX * 2;
+  const height = 18;
+  const left = centerX - width / 2;
+  const top = centerY - height / 2;
+
+  ctx.fillStyle = COLORS.badgeBg;
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(left, top, width, height);
+  ctx.strokeRect(left, top, width, height);
+
+  ctx.fillStyle = textColor;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, centerX, centerY + 0.5);
+  ctx.restore();
+}
+
+function drawBackground(
+  ctx: CanvasRenderingContext2D,
+  viewMode: StrategicViewMode,
+): void {
+  ctx.fillStyle =
+    viewMode === 'present'
+      ? COLORS.bgPresent
+      : viewMode === 'past_mutable'
+        ? COLORS.bgPastMutable
+        : COLORS.bgPastCrystallized;
+  ctx.fillRect(0, 0, STRATEGIC_MAP_WIDTH, STRATEGIC_MAP_HEIGHT);
+
+  ctx.strokeStyle = COLORS.grid;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  const step = 60;
+  for (let x = step; x < STRATEGIC_MAP_WIDTH; x += step) {
+    ctx.moveTo(x + 0.5, 0);
+    ctx.lineTo(x + 0.5, STRATEGIC_MAP_HEIGHT);
+  }
+  for (let y = step; y < STRATEGIC_MAP_HEIGHT; y += step) {
+    ctx.moveTo(0, y + 0.5);
+    ctx.lineTo(STRATEGIC_MAP_WIDTH, y + 0.5);
+  }
+  ctx.stroke();
+
+  if (viewMode !== 'present') {
+    ctx.save();
+    ctx.strokeStyle =
+      viewMode === 'past_mutable' ? COLORS.eligibleRing : '#a78bfa';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(2, 2, STRATEGIC_MAP_WIDTH - 4, STRATEGIC_MAP_HEIGHT - 4);
+    ctx.restore();
+  }
+}
+
+function drawEdges(
+  ctx: CanvasRenderingContext2D,
+  state: StrategicState,
+  selectedNodeId: string | null,
+): void {
+  const drawn = new Set<string>();
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    const fromPos = STRATEGIC_NODE_LAYOUT[nodeId];
+    if (!node || !fromPos) continue;
+
+    for (const neighborId of node.neighbors) {
+      const key = nodeId < neighborId ? `${nodeId}|${neighborId}` : `${neighborId}|${nodeId}`;
+      if (drawn.has(key)) continue;
+      drawn.add(key);
+
+      const toPos = STRATEGIC_NODE_LAYOUT[neighborId];
+      if (!toPos) continue;
+
+      const isSelectedEdge =
+        selectedNodeId === nodeId || selectedNodeId === neighborId;
+
+      ctx.save();
+      ctx.strokeStyle = isSelectedEdge ? COLORS.edgeSelected : COLORS.edge;
+      ctx.lineWidth = isSelectedEdge ? 2.5 : 2;
+      ctx.beginPath();
+      ctx.moveTo(fromPos.x, fromPos.y);
+      ctx.lineTo(toPos.x, toPos.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+function drawPendingAttacks(
+  ctx: CanvasRenderingContext2D,
+  state: StrategicState,
+): void {
+  for (const attack of state.pendingAttacks) {
+    const from = STRATEGIC_NODE_LAYOUT[attack.fromNodeId];
+    const to = STRATEGIC_NODE_LAYOUT[attack.targetNodeId];
+    if (!from || !to) continue;
+
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1) continue;
+
+    const ux = dx / len;
+    const uy = dy / len;
+    const startX = from.x + ux * (STRATEGIC_NODE_RADIUS + 6);
+    const startY = from.y + uy * (STRATEGIC_NODE_RADIUS + 6);
+    const endX = to.x - ux * (STRATEGIC_NODE_RADIUS + 10);
+    const endY = to.y - uy * (STRATEGIC_NODE_RADIUS + 10);
+
+    ctx.save();
+    ctx.strokeStyle = COLORS.pendingAttack;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+
+    // Arrowhead
+    ctx.setLineDash([]);
+    ctx.fillStyle = COLORS.pendingAttack;
+    const headLen = 10;
+    const angle = Math.atan2(dy, dx);
+    ctx.beginPath();
+    ctx.moveTo(endX, endY);
+    ctx.lineTo(
+      endX - headLen * Math.cos(angle - Math.PI / 6),
+      endY - headLen * Math.sin(angle - Math.PI / 6),
+    );
+    ctx.lineTo(
+      endX - headLen * Math.cos(angle + Math.PI / 6),
+      endY - headLen * Math.sin(angle + Math.PI / 6),
+    );
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawNode(
+  ctx: CanvasRenderingContext2D,
+  node: StrategicNodeState,
+  x: number,
+  y: number,
+  overlay: StrategicRenderOverlay,
+  eligibleInfo: EligibleInterventionTarget | undefined,
+): void {
+  const isSelected = overlay.selectedNodeId === node.id;
+  const isHovered = overlay.hoveredNodeId === node.id;
+  const isFlipped =
+    overlay.viewMode === 'present' && overlay.flippedNodeIds.has(node.id);
+
+  // Outer eligibility highlight in mutable past view.
+  if (overlay.viewMode === 'past_mutable' && eligibleInfo) {
+    const ringColor = eligibleInfo.hasHistoricalBattle
+      ? COLORS.battleSiteRing
+      : COLORS.eligibleRing;
+    ctx.save();
+    ctx.strokeStyle = ringColor;
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 10, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Outer highlight for nodes flipped by a temporal intervention in Present view.
+  if (isFlipped) {
+    ctx.save();
+    ctx.strokeStyle = COLORS.flippedRingOuter;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 12, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = COLORS.flippedRingInner;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 7, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Hover or selection ring.
+  if (isSelected) {
+    ctx.save();
+    ctx.strokeStyle = COLORS.selectedRing;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (isHovered) {
+    ctx.save();
+    ctx.strokeStyle = COLORS.hoverRing;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Core faction geometric body.
+  drawFactionNodeShape(ctx, x, y, STRATEGIC_NODE_RADIUS, node.owner);
+
+  // Defense Tier label + 4-pip tier bar inside the node.
+  ctx.save();
+  ctx.fillStyle = COLORS.textPrimary;
+  ctx.font = 'bold 16px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(`T${node.defenseTier}`, x, y - 5);
+
+  const pipSize = 6;
+  const pipGap = 4;
+  const totalPipWidth = 4 * pipSize + 3 * pipGap;
+  const pipStartX = x - totalPipWidth / 2;
+  const pipY = y + 9;
+  for (let tier = 1; tier <= 4; tier += 1) {
+    ctx.fillStyle =
+      tier <= node.defenseTier ? COLORS.pipActive : COLORS.pipInactive;
+    ctx.fillRect(pipStartX + (tier - 1) * (pipSize + pipGap), pipY, pipSize, pipSize);
+  }
+  ctx.restore();
+
+  // Top status badge (FLIPPED / BATTLE SITE / INTERVENE).
+  if (isFlipped) {
+    drawPillBadge(
+      ctx,
+      x,
+      y - STRATEGIC_NODE_RADIUS - 20,
+      'FLIPPED',
+      COLORS.flippedRingOuter,
+      COLORS.flippedRingOuter,
+    );
+  } else if (overlay.viewMode === 'past_mutable' && eligibleInfo) {
+    const label = eligibleInfo.hasHistoricalBattle ? 'BATTLE SITE' : 'INTERVENE';
+    const color = eligibleInfo.hasHistoricalBattle
+      ? COLORS.battleSiteRing
+      : COLORS.eligibleRing;
+    drawPillBadge(ctx, x, y - STRATEGIC_NODE_RADIUS - 20, label, color, color);
+  }
+
+  // Bottom labels: Node Name + Fleet Count.
+  ctx.save();
+  ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  ctx.fillStyle = COLORS.textPrimary;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(node.name, x, y + STRATEGIC_NODE_RADIUS + 10);
+
+  const ownerTag =
+    node.owner === 'player'
+      ? 'Hegemony'
+      : node.owner === 'minor'
+        ? 'Minor'
+        : 'Neutral';
+  const fleetLabel = `${ownerTag} | Fleet: ${node.fleet.length}`;
+  ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  ctx.fillStyle = COLORS.textSecondary;
+  ctx.fillText(fleetLabel, x, y + STRATEGIC_NODE_RADIUS + 26);
+  ctx.restore();
+}
+
+function drawViewModeWatermark(
+  ctx: CanvasRenderingContext2D,
+  state: StrategicState,
+  overlay: StrategicRenderOverlay,
+): void {
+  let text: string;
+  let borderColor: string;
+  let textColor: string;
+
+  if (overlay.viewMode === 'present') {
+    text = `PRESENT — TURN ${state.turn}`;
+    borderColor = '#3b82f6';
+    textColor = '#93c5fd';
+  } else if (overlay.viewMode === 'past_mutable') {
+    const turnsBack = overlay.presentTurn - state.turn;
+    text = `HISTORICAL SNAPSHOT: TURN ${state.turn} (-${turnsBack}T) — READ-ONLY`;
+    borderColor = COLORS.eligibleRing;
+    textColor = COLORS.eligibleRing;
+  } else {
+    text = `CRYSTALLIZED HISTORY: TURN ${state.turn} — PERMANENTLY LOCKED`;
+    borderColor = '#a78bfa';
+    textColor = '#c4b5fd';
+  }
+
+  ctx.save();
+  ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  const width = Math.ceil(ctx.measureText(text).width) + 18;
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(14, 12, width, 24);
+  ctx.strokeRect(14, 12, width, 24);
+
+  ctx.fillStyle = textColor;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 23, 24.5);
+  ctx.restore();
+}
+
+/**
+ * Renders the 6-node greybox strategic graph onto an HTML5 Canvas.
+ */
+export function renderStrategicCanvas(
+  canvas: HTMLCanvasElement,
+  state: StrategicState,
+  overlay: StrategicRenderOverlay,
+): void {
+  const ctx = resizeStrategicCanvas(canvas);
+  drawBackground(ctx, overlay.viewMode);
+  drawEdges(ctx, state, overlay.selectedNodeId);
+
+  if (overlay.viewMode === 'present') {
+    drawPendingAttacks(ctx, state);
+  }
+
+  const eligibleMap = new Map<string, EligibleInterventionTarget>();
+  for (const target of overlay.eligibleTargets) {
+    eligibleMap.set(target.nodeId, target);
+  }
+
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    const pos = STRATEGIC_NODE_LAYOUT[nodeId];
+    if (!node || !pos) continue;
+    drawNode(ctx, node, pos.x, pos.y, overlay, eligibleMap.get(nodeId));
+  }
+
+  drawViewModeWatermark(ctx, state, overlay);
+}

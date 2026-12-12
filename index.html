@@ -1,0 +1,606 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Temporal Grand Strategy — Greybox Vertical Slice</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 14px;
+        background: #020617;
+        color: #e2e8f0;
+        display: flex;
+        justify-content: center;
+      }
+
+      #app-root {
+        width: 1320px;
+        max-width: 100%;
+      }
+
+      .view-shell {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .view-shell[hidden],
+      [hidden] {
+        display: none !important;
+      }
+
+      .panel,
+      .hud-bar,
+      .timeline-bar,
+      .ripple-banner,
+      .telemetry,
+      .outcome {
+        background: #0f172a;
+        border: 1px solid #334155;
+        padding: 10px 12px;
+      }
+
+      .hud-bar,
+      .telemetry {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 13px;
+      }
+
+      .hud-group,
+      .btn-group,
+      .action-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .era-badge {
+        padding: 4px 10px;
+        border: 1px solid #3b82f6;
+        background: #172554;
+        color: #93c5fd;
+        font-weight: 700;
+      }
+
+      .era-badge[data-mode='past_mutable'] {
+        border-color: #22d3ee;
+        background: #083344;
+        color: #67e8f9;
+      }
+
+      .era-badge[data-mode='past_crystallized'] {
+        border-color: #a78bfa;
+        background: #2e1065;
+        color: #ddd6fe;
+      }
+
+      .resource-pill {
+        padding: 4px 10px;
+        background: #1e293b;
+        border: 1px solid #475569;
+      }
+
+      button {
+        font: inherit;
+        font-size: 12px;
+        padding: 6px 11px;
+        background: #1e293b;
+        color: #e2e8f0;
+        border: 1px solid #475569;
+        cursor: pointer;
+      }
+
+      button:hover:not(:disabled) {
+        background: #334155;
+      }
+
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      button[data-active='true'],
+      .btn-primary {
+        background: #1d4ed8;
+        border-color: #60a5fa;
+        color: #ffffff;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: #2563eb;
+      }
+
+      #btn-end-turn {
+        background: #15803d;
+        border-color: #4ade80;
+        color: #ffffff;
+        font-weight: 700;
+      }
+
+      #btn-end-turn:hover:not(:disabled) {
+        background: #16a34a;
+      }
+
+      #btn-tactical-attack-move[data-active='true'] {
+        background: #b45309;
+        border-color: #f59e0b;
+      }
+
+      .btn-small {
+        padding: 3px 8px;
+        font-size: 11px;
+      }
+
+      .ripple-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        border-color: #22c55e;
+        background: #052e16;
+        font-size: 13px;
+      }
+
+      .strategic-workspace {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 360px;
+        gap: 10px;
+        align-items: start;
+      }
+
+      @media (max-width: 1040px) {
+        .strategic-workspace {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .map-column {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      #strategic-canvas,
+      #tactical-canvas {
+        width: 100%;
+        display: block;
+        border: 1px solid #334155;
+        user-select: none;
+        touch-action: none;
+      }
+
+      #strategic-canvas {
+        aspect-ratio: 960 / 420;
+      }
+
+      #tactical-canvas {
+        max-width: 960px;
+        aspect-ratio: 16 / 9;
+        margin: 0 auto;
+      }
+
+      .node-quick-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .node-chip {
+        font-size: 11px;
+        padding: 4px 8px;
+      }
+
+      .node-chip[data-owner='player'] {
+        border-color: #3b82f6;
+      }
+
+      .node-chip[data-owner='minor'] {
+        border-color: #ef4444;
+      }
+
+      .node-chip[data-eligible='true'] {
+        border-color: #22d3ee;
+      }
+
+      .node-chip[data-flipped='true'] {
+        border-color: #facc15;
+        background: #14532d;
+      }
+
+      .inspector-panel {
+        min-height: 420px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        font-size: 12px;
+      }
+
+      .inspector-panel h2 {
+        margin: 0;
+        font-size: 16px;
+        color: #f8fafc;
+      }
+
+      .inspector-panel h3 {
+        margin: 8px 0 4px;
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #93c5fd;
+      }
+
+      .inspector-panel p {
+        margin: 4px 0;
+      }
+
+      .inspector-meta {
+        padding: 6px 8px;
+        background: #1e293b;
+        border: 1px solid #334155;
+        line-height: 1.4;
+      }
+
+      .muted {
+        color: #94a3b8;
+      }
+
+      .callout {
+        padding: 8px;
+        background: #1e293b;
+        border-left: 3px solid #f59e0b;
+        color: #fde68a;
+      }
+
+      .callout-locked {
+        border-left-color: #a78bfa;
+        color: #ddd6fe;
+      }
+
+      .unit-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 170px;
+        overflow-y: auto;
+        padding: 6px;
+        background: #020617;
+        border: 1px solid #1e293b;
+      }
+
+      .unit-group-title {
+        font-size: 11px;
+        color: #93c5fd;
+        margin-top: 4px;
+      }
+
+      .unit-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        font-size: 12px;
+      }
+
+      .intervention-box {
+        margin-top: 6px;
+        padding: 8px;
+        border: 1px solid #22d3ee;
+        background: #082032;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .intervention-fleet-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .cost-preview {
+        padding: 6px 8px;
+        background: #020617;
+        border: 1px solid #334155;
+        font-size: 12px;
+      }
+
+      .error-text {
+        color: #fca5a5;
+        border-color: #ef4444;
+      }
+
+      .feedback-line {
+        padding: 6px 8px;
+        background: #1e293b;
+        border-left: 3px solid #60a5fa;
+      }
+
+      .timeline-bar {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .timeline-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+      }
+
+      .timeline-legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        font-size: 11px;
+        color: #94a3b8;
+      }
+
+      .legend-swatch {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        margin-right: 4px;
+        vertical-align: middle;
+      }
+
+      #timeline-slider {
+        width: 100%;
+        accent-color: #22d3ee;
+      }
+
+      .timeline-turns {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .turn-pill {
+        font-size: 12px;
+        padding: 5px 10px;
+      }
+
+      .turn-pill[data-zone='crystallized'] {
+        background: #1e1b2e;
+        border-color: #6d28d9;
+        color: #c4b5fd;
+      }
+
+      .turn-pill[data-zone='mutable'] {
+        background: #083344;
+        border-color: #06b6d4;
+        color: #cffafe;
+      }
+
+      .turn-pill[data-zone='present'] {
+        background: #172554;
+        border-color: #3b82f6;
+        color: #dbeafe;
+        font-weight: 700;
+      }
+
+      .turn-pill[data-active='true'] {
+        outline: 2px solid #facc15;
+        outline-offset: 1px;
+      }
+
+      .outcome {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 13px;
+        max-width: 960px;
+        width: 100%;
+        margin: 0 auto;
+      }
+
+      .outcome[data-winner='player'] {
+        border-color: #22c55e;
+        background: #052e16;
+      }
+
+      .outcome[data-winner='enemy'] {
+        border-color: #ef4444;
+        background: #450a0a;
+      }
+
+      .legend {
+        max-width: 960px;
+        width: 100%;
+        margin: 0 auto;
+        font-size: 12px;
+        color: #94a3b8;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app-root">
+      <!-- STRATEGIC MAP & TIMELINE VIEW -->
+      <section id="strategic-view" class="view-shell" aria-label="Strategic Map">
+        <header class="hud-bar">
+          <div class="hud-group">
+            <span id="hud-era" class="era-badge" data-mode="present">
+              PRESENT — TURN 1
+            </span>
+            <span id="hud-alloy" class="resource-pill">Alloy: 60 (+20/t)</span>
+            <span id="hud-chrono" class="resource-pill">
+              Chrono-Charge: 40 (+15/t)
+            </span>
+          </div>
+          <div class="btn-group">
+            <button id="btn-return-present" type="button" hidden>
+              Return to Present
+            </button>
+            <button id="btn-end-turn" type="button">End Turn</button>
+          </div>
+        </header>
+
+        <section
+          id="ripple-banner"
+          class="ripple-banner"
+          hidden
+          aria-live="polite"
+        >
+          <span id="ripple-text"></span>
+          <button id="btn-dismiss-ripple" type="button" class="btn-small">
+            Dismiss
+          </button>
+        </section>
+
+        <div class="strategic-workspace">
+          <div class="map-column">
+            <canvas
+              id="strategic-canvas"
+              width="960"
+              height="420"
+              aria-label="Strategic 6-Node Campaign Map"
+            ></canvas>
+            <div
+              id="node-quick-strip"
+              class="node-quick-strip"
+              aria-label="Quick Node Selector"
+            ></div>
+          </div>
+
+          <aside class="panel inspector-panel" aria-label="Node Inspector">
+            <div id="inspector-content"></div>
+          </aside>
+        </div>
+
+        <footer class="timeline-bar" aria-label="Timeline Scrubber">
+          <div class="timeline-header">
+            <strong id="timeline-summary">
+              Horizon (8T): Mutable [none yet] | Crystallized [none] | Present [T1]
+            </strong>
+            <div class="timeline-legend">
+              <span>
+                <span
+                  class="legend-swatch"
+                  style="background: #6d28d9"
+                ></span>
+                Crystallized (Locked)
+              </span>
+              <span>
+                <span
+                  class="legend-swatch"
+                  style="background: #06b6d4"
+                ></span>
+                Mutable 8-Turn Window
+              </span>
+              <span>
+                <span
+                  class="legend-swatch"
+                  style="background: #3b82f6"
+                ></span>
+                Present
+              </span>
+            </div>
+          </div>
+          <input
+            id="timeline-slider"
+            type="range"
+            min="1"
+            max="1"
+            value="1"
+            aria-label="Scrub Historical Turn"
+          />
+          <div id="timeline-turns" class="timeline-turns"></div>
+        </footer>
+      </section>
+
+      <!-- LIVE TACTICAL INTERVENTION VIEW -->
+      <section
+        id="tactical-view"
+        class="view-shell"
+        hidden
+        aria-label="Live Tactical Intervention Skirmish"
+      >
+        <header class="hud-bar">
+          <strong id="tactical-title">Tactical Intervention</strong>
+          <div class="btn-group">
+            <button id="btn-tactical-select-all" type="button">
+              Select All
+            </button>
+            <button
+              id="btn-tactical-attack-move"
+              type="button"
+              data-active="false"
+            >
+              Attack-Move (A)
+            </button>
+            <button id="btn-tactical-abort" type="button">
+              Cancel &amp; Return
+            </button>
+          </div>
+        </header>
+
+        <section class="telemetry" aria-label="Battle Status">
+          <span id="tactical-time">t = 0.0s (tick 0)</span>
+          <span id="tactical-selected">Selected: 0</span>
+          <span id="tactical-counts">Player: 0 | Enemy: 0</span>
+        </section>
+
+        <canvas
+          id="tactical-canvas"
+          width="960"
+          height="540"
+          aria-label="Tactical Skirmish Battlefield"
+        ></canvas>
+
+        <section
+          id="tactical-outcome-banner"
+          class="outcome"
+          hidden
+          aria-live="polite"
+        >
+          <strong id="tactical-outcome-winner"></strong>
+          <span id="tactical-outcome-survivors"></span>
+          <span id="tactical-outcome-ripple"></span>
+          <div class="btn-group">
+            <button
+              id="btn-return-strategic"
+              type="button"
+              class="btn-primary"
+            >
+              Return to Strategic Map (Present)
+            </button>
+          </div>
+        </section>
+
+        <footer class="legend">
+          <span>
+            Controls: Left-Click / Drag Box = Select | Right-Click Ground = Move
+            | Right-Click Enemy = Focus Attack | A + Click or Shift +
+            Right-Click = Attack-Move
+          </span>
+          <span>Blue Triangle: Original Ship</span>
+          <span>Cyan/Gold Shape: Injected Future Unit</span>
+          <span>Red Triangle/Square: Enemy Garrison / Static Turret</span>
+        </footer>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
