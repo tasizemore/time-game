@@ -95,7 +95,8 @@
         border: 1px solid #475569;
       }
 
-      button {
+      button,
+      select {
         font: inherit;
         font-size: 12px;
         padding: 6px 11px;
@@ -103,6 +104,29 @@
         color: #e2e8f0;
         border: 1px solid #475569;
         cursor: pointer;
+      }
+
+      .debt-ledger-panel {
+        background: #1e1b2e;
+        border: 1px solid #a855f7;
+        padding: 8px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 12px;
+      }
+
+      .debt-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .debt-urgent {
+        color: #fca5a5;
+        font-weight: 700;
       }
 
       button:hover:not(:disabled) {
@@ -148,12 +172,78 @@
 
       .ripple-banner {
         display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
+        flex-direction: column;
+        gap: 8px;
         border-color: #22c55e;
         background: #052e16;
         font-size: 13px;
+      }
+
+      .ripple-summary-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .ripple-details {
+        border-top: 1px solid #166534;
+        padding-top: 8px;
+        font-size: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        color: #dcfce7;
+      }
+
+      .forecast-box {
+        padding: 6px 8px;
+        background: #020617;
+        border: 1px solid #1e3a8a;
+        font-size: 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .forecast-warning {
+        color: #fcd34d;
+      }
+
+      .battle-decision-box[data-cascade='true'] {
+        border-color: #22d3ee;
+        background: #082f49;
+      }
+
+      .turn-pill[data-rippled='true'] {
+        border-color: #facc15;
+      }
+
+      .match-banner,
+      .battle-decision-box {
+        background: #0f172a;
+        border: 2px solid #f59e0b;
+        padding: 10px 12px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 13px;
+      }
+
+      .match-banner[data-status='player_victory'] {
+        border-color: #22c55e;
+        background: #052e16;
+      }
+
+      .match-banner[data-status='player_defeat'] {
+        border-color: #ef4444;
+        background: #450a0a;
+      }
+
+      .battle-decision-box {
+        background: #1e1b18;
       }
 
       .strategic-workspace {
@@ -185,7 +275,7 @@
       }
 
       #strategic-canvas {
-        aspect-ratio: 960 / 420;
+        aspect-ratio: 960 / 440;
       }
 
       #tactical-canvas {
@@ -207,6 +297,10 @@
 
       .node-chip[data-owner='player'] {
         border-color: #3b82f6;
+      }
+
+      .node-chip[data-owner='rival'] {
+        border-color: #f97316;
       }
 
       .node-chip[data-owner='minor'] {
@@ -449,12 +543,63 @@
             </span>
           </div>
           <div class="btn-group">
+            <select id="select-faction" aria-label="Select Player Faction">
+              <option value="hegemony">Faction: Hegemony</option>
+              <option value="vanguard">Faction: Vanguard</option>
+            </select>
             <button id="btn-return-present" type="button" hidden>
               Return to Present
             </button>
             <button id="btn-end-turn" type="button">End Turn</button>
+            <button id="btn-new-match" type="button">New Match</button>
           </div>
         </header>
+
+        <section
+          id="debt-ledger-panel"
+          class="debt-ledger-panel"
+          hidden
+          aria-live="polite"
+        >
+          <strong id="debt-ledger-title">Vanguard Temporal Debt Ledger</strong>
+          <div id="debt-ledger-list"></div>
+        </section>
+
+        <section
+          id="match-banner"
+          class="match-banner"
+          hidden
+          aria-live="polite"
+        >
+          <strong id="match-banner-text"></strong>
+          <button id="btn-match-new" type="button" class="btn-primary">
+            Start New Match
+          </button>
+        </section>
+
+        <section
+          id="pending-battle-panel"
+          class="battle-decision-box"
+          hidden
+          aria-live="polite"
+        >
+          <div>
+            <strong id="pending-battle-title"></strong>
+            <div id="pending-battle-detail" class="muted"></div>
+          </div>
+          <div class="btn-group">
+            <button id="btn-battle-autoresolve" type="button">
+              Auto-Resolve
+            </button>
+            <button
+              id="btn-battle-fight"
+              type="button"
+              class="btn-primary"
+            >
+              Fight Tactically
+            </button>
+          </div>
+        </section>
 
         <section
           id="ripple-banner"
@@ -462,10 +607,22 @@
           hidden
           aria-live="polite"
         >
-          <span id="ripple-text"></span>
-          <button id="btn-dismiss-ripple" type="button" class="btn-small">
-            Dismiss
-          </button>
+          <div class="ripple-summary-row">
+            <span id="ripple-text"></span>
+            <div class="btn-group">
+              <button
+                id="btn-toggle-ripple-details"
+                type="button"
+                class="btn-small"
+              >
+                Details
+              </button>
+              <button id="btn-dismiss-ripple" type="button" class="btn-small">
+                Dismiss
+              </button>
+            </div>
+          </div>
+          <div id="ripple-details" class="ripple-details" hidden></div>
         </section>
 
         <div class="strategic-workspace">
@@ -473,8 +630,8 @@
             <canvas
               id="strategic-canvas"
               width="960"
-              height="420"
-              aria-label="Strategic 6-Node Campaign Map"
+              height="440"
+              aria-label="Strategic Campaign Map"
             ></canvas>
             <div
               id="node-quick-strip"

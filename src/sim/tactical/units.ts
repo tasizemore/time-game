@@ -9,6 +9,9 @@ function validateUnitCatalog(raw: unknown): TacticalUnitCatalog {
     'light_corvette',
     'heavy_cruiser',
     'dreadnought',
+    'strike_raider',
+    'pulse_interceptor',
+    'phase_cruiser',
     'defense_turret',
   ];
 
@@ -23,6 +26,9 @@ function validateUnitCatalog(raw: unknown): TacticalUnitCatalog {
     light_corvette: { ...catalog.light_corvette! },
     heavy_cruiser: { ...catalog.heavy_cruiser! },
     dreadnought: { ...catalog.dreadnought! },
+    strike_raider: { ...catalog.strike_raider! },
+    pulse_interceptor: { ...catalog.pulse_interceptor! },
+    phase_cruiser: { ...catalog.phase_cruiser! },
     defense_turret: { ...catalog.defense_turret! },
   };
 }

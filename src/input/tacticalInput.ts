@@ -46,6 +46,7 @@ function hitTestUnit(
 
   for (const unit of units) {
     if (!unit.alive || unit.team !== team) continue;
+    if (team === 'player' && unit.isStatic) continue;
     const hitRadius = unit.radius + CLICK_HIT_PADDING;
     const dx = unit.x - point.x;
     const dy = unit.y - point.y;
@@ -221,7 +222,7 @@ export function createTacticalInputController(
         selectedUnitIds.clear();
       }
       for (const unit of state.units) {
-        if (!unit.alive || unit.team !== 'player') continue;
+        if (!unit.alive || unit.team !== 'player' || unit.isStatic) continue;
         if (
           unit.x >= rect.x &&
           unit.x <= rect.x + rect.width &&
@@ -293,7 +294,7 @@ export function createTacticalInputController(
       const state = callbacks.getState();
       selectedUnitIds.clear();
       for (const unit of state.units) {
-        if (unit.alive && unit.team === 'player') {
+        if (unit.alive && unit.team === 'player' && !unit.isStatic) {
           selectedUnitIds.add(unit.id);
         }
       }

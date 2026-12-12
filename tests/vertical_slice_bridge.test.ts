@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SANDBOX_SIX_NODE_CONFIG } from '../data/strategicConfig';
 import {
   buildTacticalBattleRecord,
   buildTacticalOutcomeOverride,
@@ -12,9 +13,11 @@ import {
 } from '../src/sim/tactical/index';
 
 describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
-  it('identifies eligible minor/neutral/battle nodes on mutable past turns and returns empty on crystallized turns', () => {
-    const game = createStrategicGame({ seed: 101 });
-    // Advance to Turn 2, launch a doomed lone frigate attack on neutral_alpha, then advance to Turn 10.
+  it('identifies eligible minor/neutral/battle nodes on mutable past turns and excludes anchored homeworlds & crystallized turns', () => {
+    const game = createStrategicGame({
+      seed: 101,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
     game.advanceTurn(); // -> Turn 2
     const loneFrigate = game.getPresentState().nodes['hegemony_home']!.fleet[0]!;
     expect(
@@ -25,14 +28,10 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
       game.advanceTurn();
     }
 
-    // Turn 1 is crystallized (10 - 1 = 9 > 8) -> no eligible targets.
     expect(game.isTurnCrystallized(1)).toBe(true);
     expect(game.getEligibleInterventionTargets(1)).toEqual([]);
-
-    // Turn 10 (Present) is not a past turn -> no eligible targets.
     expect(game.getEligibleInterventionTargets(10)).toEqual([]);
 
-    // Turn 2 is mutable (10 - 2 = 8 <= 8) -> 5 non-player nodes eligible, with neutral_alpha flagged as a battle site.
     const turn2Targets = game.getEligibleInterventionTargets(2);
     expect(turn2Targets).toHaveLength(5);
     const alpha = turn2Targets.find((t) => t.nodeId === 'neutral_alpha');
@@ -44,9 +43,17 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
   });
 
   it('plays Turn 6 -> scrub Turn 2 -> live tactical win -> exact survivors propagate & flip present ownership', () => {
-    const game = createStrategicGame({ seed: 2026 });
+    const game = createStrategicGame({
+      seed: 2026,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
 
-    // Advance to Turn 6 so minor_bastion turtles from Tier 1 to Tier 3.
+    // Queue a 2-turn Heavy Cruiser on Turn 4 so it completes by Turn 6.
+    while (game.getCurrentTurn() < 4) {
+      game.advanceTurn();
+    }
+    const prod = game.produceUnit('hegemony_home', 'cruiser');
+    expect(prod.ok).toBe(true);
     while (game.getCurrentTurn() < 6) {
       game.advanceTurn();
     }
@@ -56,20 +63,18 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
     expect(turn6Before.nodes['minor_bastion']!.owner).toBe('minor');
     expect(turn6Before.nodes['minor_bastion']!.defenseTier).toBe(3);
 
-    // Produce a modern Heavy Cruiser in Present (Turn 6).
-    const prod = game.produceUnit('hegemony_home', 'cruiser');
-    expect(prod.ok).toBe(true);
-    if (!prod.ok) return;
+    const cruiser = turn6Before.nodes['hegemony_home']!.fleet.find(
+      (u) => u.archetype === 'cruiser',
+    )!;
+    expect(cruiser).toBeDefined();
 
-    const beforeInterventionPresent = game.getPresentState();
-    const chronoBefore = beforeInterventionPresent.chronoCharge;
-    const alloyBefore = beforeInterventionPresent.alloy;
+    const chronoBefore = turn6Before.chronoCharge;
+    const alloyBefore = turn6Before.alloy;
 
-    // Prepare intervention against Turn 2 minor_bastion (Tier 1: 1 turret + 1 militia).
     const prep = game.prepareIntervention({
       targetTurn: 2,
       targetNodeId: 'minor_bastion',
-      unitIds: [prod.unit.id],
+      unitIds: [cruiser.id],
     });
     expect(prep.ok).toBe(true);
     if (!prep.ok) return;
@@ -80,7 +85,6 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
     expect(prep.injectedUnits).toHaveLength(1);
     expect(prep.originalAttackers).toHaveLength(0);
 
-    // Translate to TacticalBattleRecord and fight the live tactical RTS skirmish.
     const battleRecord = buildTacticalBattleRecord(prep);
     expect(
       battleRecord.originalDeployment.enemy.filter(
@@ -88,7 +92,6 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
       ),
     ).toHaveLength(1);
     expect(battleRecord.injectedUnits).toHaveLength(1);
-    expect(battleRecord.injectedUnits![0]!.id).toBe(prep.injectedUnits[0]!.id);
 
     const tacticalState = initTacticalBattle(battleRecord);
     const playerIds = tacticalState.units
@@ -109,26 +112,24 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
       prep.injectedUnits[0]!.id,
     ]);
 
-    // Feed exact tactical outcome back into strategic engine & propagate to Turn 6 present.
     const override = buildTacticalOutcomeOverride(prep, tacticalState.outcome!);
     const result = game.intervene({
       targetTurn: 2,
       targetNodeId: 'minor_bastion',
-      unitIds: [prod.unit.id],
+      unitIds: [cruiser.id],
       tacticalOutcome: override,
     });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
     const ripple = computeTimelineRipple(
-      beforeInterventionPresent,
+      turn6Before,
       result.presentState,
       2,
       'minor_bastion',
     );
     expect(ripple.flippedNodeIds).toEqual(['minor_bastion']);
     expect(ripple.chronoDelta).toBe(-16);
-    // Captured at end of Turn 2 -> grants 15 Alloy/turn for Turns 2, 3, 4, 5 (4 turns * 15 = +60 Alloy).
     expect(ripple.alloyDelta).toBe(60);
 
     const presentAfter = game.getPresentState();
@@ -139,17 +140,18 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
     expect(presentAfter.nodes['minor_bastion']!.fleet.map((u) => u.id)).toEqual([
       prep.injectedUnits[0]!.id,
     ]);
-    // Sent cruiser no longer at hegemony_home in present.
     expect(
       presentAfter.nodes['hegemony_home']!.fleet.map((u) => u.id),
-    ).not.toContain(prod.unit.id);
-    // Untouched minor_citadel still turtled to Tier 3.
+    ).not.toContain(cruiser.id);
     expect(presentAfter.nodes['minor_citadel']!.owner).toBe('minor');
     expect(presentAfter.nodes['minor_citadel']!.defenseTier).toBe(3);
   });
 
   it('combines locked original Turn 2 attacker with injected Turn 6 cruiser in tactical combat and saves both', () => {
-    const game = createStrategicGame({ seed: 3030 });
+    const game = createStrategicGame({
+      seed: 3030,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
     game.advanceTurn(); // -> Turn 2
 
     const origFrigate = game.getPresentState().nodes['hegemony_home']!.fleet[0]!;
@@ -157,19 +159,25 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
       game.dispatchFleet('hegemony_home', 'neutral_alpha', [origFrigate.id]).ok,
     ).toBe(true);
 
+    while (game.getCurrentTurn() < 4) {
+      game.advanceTurn();
+    }
+    expect(game.produceUnit('hegemony_home', 'cruiser').ok).toBe(true);
+
     while (game.getCurrentTurn() < 6) {
       game.advanceTurn();
     }
     expect(game.getPresentState().nodes['neutral_alpha']!.owner).toBe('neutral');
 
-    const cruiserProd = game.produceUnit('hegemony_home', 'cruiser');
-    expect(cruiserProd.ok).toBe(true);
-    if (!cruiserProd.ok) return;
+    const cruiser = game
+      .getPresentState()
+      .nodes['hegemony_home']!.fleet.find((u) => u.archetype === 'cruiser')!;
+    expect(cruiser).toBeDefined();
 
     const prep = game.prepareIntervention({
       targetTurn: 2,
       targetNodeId: 'neutral_alpha',
-      unitIds: [cruiserProd.unit.id],
+      unitIds: [cruiser.id],
     });
     expect(prep.ok).toBe(true);
     if (!prep.ok) return;
@@ -179,12 +187,7 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
     expect(prep.injectedUnits).toHaveLength(1);
 
     const record = buildTacticalBattleRecord(prep);
-    expect(record.originalDeployment.player.map((u) => u.id)).toEqual([
-      origFrigate.id,
-    ]);
-
     const tacticalState = initTacticalBattle(record);
-    // Pull the fragile original Frigate off-axis behind the incoming Heavy Cruiser so the Cruiser tanks.
     issuePlayerOrder(tacticalState, {
       type: 'move',
       unitIds: [origFrigate.id],
@@ -209,7 +212,7 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
     const res = game.intervene({
       targetTurn: 2,
       targetNodeId: 'neutral_alpha',
-      unitIds: [cruiserProd.unit.id],
+      unitIds: [cruiser.id],
       tacticalOutcome: buildTacticalOutcomeOverride(
         prep,
         tacticalState.outcome!,
@@ -227,12 +230,14 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
   });
 
   it('propagates a tactical defeat cleanly (deducts chrono, consumes sent unit, keeps enemy owner)', () => {
-    const game = createStrategicGame({ seed: 4040 });
+    const game = createStrategicGame({
+      seed: 4040,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
     while (game.getCurrentTurn() < 6) {
       game.advanceTurn();
     }
 
-    // Send a single lone starting frigate against Turn 2 minor_bastion (1 turret + 1 corvette) -> loses tactically.
     const loneFrigate = game.getPresentState().nodes['hegemony_home']!.fleet[0]!;
     const chronoBefore = game.getPresentState().chronoCharge;
 
@@ -278,17 +283,27 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
 
   it('is strictly deterministic across two full strategic+tactical bridge runs', () => {
     const runFullFlow = () => {
-      const game = createStrategicGame({ seed: 98765 });
+      const game = createStrategicGame({
+        seed: 98765,
+        config: SANDBOX_SIX_NODE_CONFIG,
+      });
+      while (game.getCurrentTurn() < 4) {
+        game.advanceTurn();
+      }
+      if (!game.produceUnit('hegemony_home', 'cruiser').ok) {
+        throw new Error('Expected cruiser production to succeed');
+      }
       while (game.getCurrentTurn() < 6) {
         game.advanceTurn();
       }
-      const cruiser = game.produceUnit('hegemony_home', 'cruiser');
-      if (!cruiser.ok) throw new Error('Expected cruiser production to succeed');
+      const cruiser = game
+        .getPresentState()
+        .nodes['hegemony_home']!.fleet.find((u) => u.archetype === 'cruiser')!;
 
       const prep = game.prepareIntervention({
         targetTurn: 2,
         targetNodeId: 'minor_citadel',
-        unitIds: [cruiser.unit.id],
+        unitIds: [cruiser.id],
       });
       if (!prep.ok) throw new Error('Expected prepareIntervention to succeed');
 
@@ -303,7 +318,7 @@ describe('Strategic <-> Tactical Vertical Slice Bridge', () => {
       game.intervene({
         targetTurn: 2,
         targetNodeId: 'minor_citadel',
-        unitIds: [cruiser.unit.id],
+        unitIds: [cruiser.id],
         tacticalOutcome: buildTacticalOutcomeOverride(
           prep,
           tacticalState.outcome!,

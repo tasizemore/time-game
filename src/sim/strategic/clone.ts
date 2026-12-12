@@ -1,9 +1,14 @@
 import type {
+  BattleOverrideRecord,
   BattleRecord,
   PendingAttack,
+  PendingCascadeBattle,
+  PendingTurnBattle,
+  ProductionJob,
   StrategicNodeState,
   StrategicState,
   TacticalOutcomeOverride,
+  TemporalDebtEntry,
   TemporalInterventionRecord,
   TurnCommand,
   TurnRecord,
@@ -18,15 +23,49 @@ export function cloneUnit(unit: UnitInstance): UnitInstance {
     power: unit.power,
     mass: unit.mass,
     createdTurn: unit.createdTurn,
+    movedThisTurn: unit.movedThisTurn,
   };
+  if (unit.unmoored !== undefined) {
+    cloned.unmoored = unit.unmoored;
+  }
+  if (unit.isBorrowed !== undefined) {
+    cloned.isBorrowed = unit.isBorrowed;
+  }
+  if (unit.borrowedDebtId !== undefined) {
+    cloned.borrowedDebtId = unit.borrowedDebtId;
+  }
   if (unit.projectedFromTurn !== undefined) {
     cloned.projectedFromTurn = unit.projectedFromTurn;
   }
   return cloned;
 }
 
+export function cloneTemporalDebt(debt: TemporalDebtEntry): TemporalDebtEntry {
+  return {
+    id: debt.id,
+    archetype: debt.archetype,
+    borrowedUnitId: debt.borrowedUnitId,
+    originNodeId: debt.originNodeId,
+    borrowedTurn: debt.borrowedTurn,
+    dueTurn: debt.dueTurn,
+    chronoCostPaid: debt.chronoCostPaid,
+    status: debt.status,
+  };
+}
+
 export function cloneUnits(units: readonly UnitInstance[]): UnitInstance[] {
   return units.map(cloneUnit);
+}
+
+export function cloneProductionJob(job: ProductionJob): ProductionJob {
+  return {
+    id: job.id,
+    archetype: job.archetype,
+    owner: job.owner,
+    turnsRemaining: job.turnsRemaining,
+    totalTurns: job.totalTurns,
+    costPaid: job.costPaid,
+  };
 }
 
 export function cloneNodeState(node: StrategicNodeState): StrategicNodeState {
@@ -35,10 +74,15 @@ export function cloneNodeState(node: StrategicNodeState): StrategicNodeState {
     name: node.name,
     neighbors: [...node.neighbors],
     owner: node.owner,
+    isHomeworld: node.isHomeworld,
+    isChronoRelay: node.isChronoRelay,
+    isAnchored: node.isAnchored,
+    paradoxStunTurns: node.paradoxStunTurns,
     defenseTier: node.defenseTier,
     alloyIncome: node.alloyIncome,
     chronoIncome: node.chronoIncome,
     fleet: cloneUnits(node.fleet),
+    productionQueue: node.productionQueue.map(cloneProductionJob),
     minorTurnsHeld: node.minorTurnsHeld,
   };
 }
@@ -63,8 +107,13 @@ export function cloneState(state: StrategicState): StrategicState {
   }
   return {
     turn: state.turn,
+    playerFaction: state.playerFaction,
     alloy: state.alloy,
+    rivalAlloy: state.rivalAlloy,
     chronoCharge: state.chronoCharge,
+    chronoIncomePenaltyTurns: state.chronoIncomePenaltyTurns,
+    temporalDebts: state.temporalDebts.map(cloneTemporalDebt),
+    matchStatus: state.matchStatus,
     nodes,
     nodeOrder: [...state.nodeOrder],
     pendingAttacks: state.pendingAttacks.map(clonePendingAttack),
@@ -82,12 +131,37 @@ export function cloneCommand(command: TurnCommand): TurnCommand {
         nodeId: command.nodeId,
         archetype: command.archetype,
       };
+    case 'cancel_production':
+      return {
+        type: 'cancel_production',
+        nodeId: command.nodeId,
+        jobId: command.jobId,
+      };
     case 'dispatch_fleet':
       return {
         type: 'dispatch_fleet',
         fromNodeId: command.fromNodeId,
         toNodeId: command.toNodeId,
         unitIds: [...command.unitIds],
+      };
+    case 'deploy_anchor':
+      return {
+        type: 'deploy_anchor',
+        nodeId: command.nodeId,
+        alloyCost: command.alloyCost,
+        chronoCost: command.chronoCost,
+      };
+    case 'borrow_from_future':
+      return {
+        type: 'borrow_from_future',
+        nodeId: command.nodeId,
+        archetype: command.archetype,
+      };
+    case 'repay_temporal_debt':
+      return {
+        type: 'repay_temporal_debt',
+        debtId: command.debtId,
+        unitId: command.unitId,
       };
     case 'temporal_departure':
       return {
@@ -164,13 +238,58 @@ export function cloneBattleRecord(battle: BattleRecord): BattleRecord {
   };
 }
 
+export function cloneBattleOverrideRecord(
+  entry: BattleOverrideRecord,
+): BattleOverrideRecord {
+  return {
+    nodeId: entry.nodeId,
+    attackerOwner: entry.attackerOwner,
+    tacticalOutcome: cloneTacticalOutcomeOverride(entry.tacticalOutcome),
+  };
+}
+
 export function cloneTurnRecord(record: TurnRecord): TurnRecord {
   return {
     turn: record.turn,
     startSnapshot: cloneState(record.startSnapshot),
     commands: record.commands.map(cloneCommand),
     interventions: record.interventions.map(cloneIntervention),
+    battleOverrides: (record.battleOverrides ?? []).map(
+      cloneBattleOverrideRecord,
+    ),
     battles: record.battles.map(cloneBattleRecord),
     crystallized: record.crystallized,
+  };
+}
+
+export function clonePendingTurnBattle(
+  battle: PendingTurnBattle,
+): PendingTurnBattle {
+  return {
+    id: battle.id,
+    turn: battle.turn,
+    nodeId: battle.nodeId,
+    nodeName: battle.nodeName,
+    attackerOwner: battle.attackerOwner,
+    defenderOwner: battle.defenderOwner,
+    defenderTier: battle.defenderTier,
+    defenderStaticPower: battle.defenderStaticPower,
+    attackerUnits: cloneUnits(battle.attackerUnits),
+    injectedUnits: cloneUnits(battle.injectedUnits),
+    defenderUnits: cloneUnits(battle.defenderUnits),
+    seed: battle.seed,
+    autoResolvePreview: cloneBattleRecord(battle.autoResolvePreview),
+  };
+}
+
+export function clonePendingCascadeBattle(
+  battle: PendingCascadeBattle,
+): PendingCascadeBattle {
+  return {
+    ...clonePendingTurnBattle(battle),
+    reason: battle.reason,
+    ...(battle.previousWinner !== undefined
+      ? { previousWinner: battle.previousWinner }
+      : {}),
   };
 }

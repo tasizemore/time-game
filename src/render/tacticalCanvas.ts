@@ -20,6 +20,9 @@ const COLORS = {
   edgeLine: '#facc15',
   playerOriginalFill: '#3b82f6',
   playerOriginalStroke: '#93c5fd',
+  playerTurretFill: '#1d4ed8',
+  playerTurretStroke: '#bfdbfe',
+  playerTurretRange: 'rgba(59, 130, 246, 0.2)',
   playerInjectedFill: '#06b6d4',
   playerInjectedStroke: '#facc15',
   enemyShipFill: '#ef4444',
@@ -102,10 +105,11 @@ function drawTurretRanges(
   ctx: CanvasRenderingContext2D,
   units: readonly TacticalUnit[],
 ): void {
-  ctx.strokeStyle = COLORS.turretRange;
   ctx.lineWidth = 1;
   for (const unit of units) {
     if (!unit.alive || !unit.isStatic) continue;
+    ctx.strokeStyle =
+      unit.team === 'player' ? COLORS.playerTurretRange : COLORS.turretRange;
     ctx.beginPath();
     ctx.arc(unit.x, unit.y, unit.range, 0, Math.PI * 2);
     ctx.stroke();
@@ -170,7 +174,10 @@ function drawUnitShape(ctx: CanvasRenderingContext2D, unit: TacticalUnit): void 
   let strokeWidth = 1.5;
 
   if (unit.team === 'player') {
-    if (unit.origin === 'injected') {
+    if (unit.isStatic) {
+      fill = COLORS.playerTurretFill;
+      stroke = COLORS.playerTurretStroke;
+    } else if (unit.origin === 'injected') {
       fill = COLORS.playerInjectedFill;
       stroke = COLORS.playerInjectedStroke;
       strokeWidth = 2;
@@ -217,6 +224,21 @@ function drawUnitShape(ctx: CanvasRenderingContext2D, unit: TacticalUnit): void 
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.lineTo(halfLen + 4, 0);
+    ctx.stroke();
+  } else if (unit.shape === 'diamond') {
+    // Vanguard high-mobility diamond strike craft + forward prow spine
+    ctx.beginPath();
+    ctx.moveTo(r * 1.3, 0);
+    ctx.lineTo(-r * 0.15, -r * 0.82);
+    ctx.lineTo(-r * 1.05, 0);
+    ctx.lineTo(-r * 0.15, r * 0.82);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.6, 0);
+    ctx.lineTo(r * 1.3, 0);
     ctx.stroke();
   } else {
     // Static Defense Turret square + rotating barrel
@@ -308,9 +330,19 @@ export function renderTacticalCanvas(
     ctx.stroke();
   }
 
-  // Unit bodies and health bars.
+  // Unit bodies, unmoored paradox rings, and health bars.
   for (const unit of state.units) {
     if (!unit.alive) continue;
+    if (unit.unmoored) {
+      ctx.save();
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.arc(unit.x, unit.y, unit.radius + 8, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
     drawUnitShape(ctx, unit);
     drawHealthBar(ctx, unit);
   }

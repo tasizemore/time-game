@@ -20,6 +20,7 @@ export interface StrategicRenderOverlay {
   hoveredNodeId: string | null;
   eligibleTargets: readonly EligibleInterventionTarget[];
   flippedNodeIds: ReadonlySet<string>;
+  scarCountsByNode?: ReadonlyMap<string, number>;
 }
 
 const COLORS = {
@@ -30,8 +31,11 @@ const COLORS = {
   edge: '#334155',
   edgeSelected: '#60a5fa',
   pendingAttack: '#f59e0b',
+  rivalPendingAttack: '#fb7185',
   playerFill: '#1d4ed8',
   playerStroke: '#93c5fd',
+  rivalFill: '#c2410c',
+  rivalStroke: '#fdba74',
   neutralFill: '#334155',
   neutralStroke: '#cbd5e1',
   minorFill: '#991b1b',
@@ -103,6 +107,10 @@ function drawFactionNodeShape(
     drawRegularPolygon(ctx, x, y, radius, 6, -Math.PI / 6);
     ctx.fillStyle = COLORS.playerFill;
     ctx.strokeStyle = COLORS.playerStroke;
+  } else if (owner === 'rival') {
+    drawRegularPolygon(ctx, x, y, radius, 4, 0);
+    ctx.fillStyle = COLORS.rivalFill;
+    ctx.strokeStyle = COLORS.rivalStroke;
   } else if (owner === 'minor') {
     drawRegularPolygon(ctx, x, y, radius, 8, Math.PI / 8);
     ctx.fillStyle = COLORS.minorFill;
@@ -239,8 +247,13 @@ function drawPendingAttacks(
     const endX = to.x - ux * (STRATEGIC_NODE_RADIUS + 10);
     const endY = to.y - uy * (STRATEGIC_NODE_RADIUS + 10);
 
+    const arrowColor =
+      attack.attackerOwner === 'rival'
+        ? COLORS.rivalPendingAttack
+        : COLORS.pendingAttack;
+
     ctx.save();
-    ctx.strokeStyle = COLORS.pendingAttack;
+    ctx.strokeStyle = arrowColor;
     ctx.lineWidth = 3;
     ctx.setLineDash([6, 4]);
     ctx.beginPath();
@@ -250,7 +263,7 @@ function drawPendingAttacks(
 
     // Arrowhead
     ctx.setLineDash([]);
-    ctx.fillStyle = COLORS.pendingAttack;
+    ctx.fillStyle = arrowColor;
     const headLen = 10;
     const angle = Math.atan2(dy, dx);
     ctx.beginPath();
@@ -271,6 +284,7 @@ function drawPendingAttacks(
 
 function drawNode(
   ctx: CanvasRenderingContext2D,
+  state: StrategicState,
   node: StrategicNodeState,
   x: number,
   y: number,
@@ -336,6 +350,31 @@ function drawNode(
   // Core faction geometric body.
   drawFactionNodeShape(ctx, x, y, STRATEGIC_NODE_RADIUS, node.owner);
 
+  // Chrono Relay subtle cyan inner ring.
+  if (node.isChronoRelay) {
+    ctx.save();
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS - 5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Chronal Anchor gold corner diamond ticks.
+  if (node.isAnchored) {
+    ctx.save();
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 2, -Math.PI * 0.15, Math.PI * 0.15);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 2, Math.PI * 0.85, Math.PI * 1.15);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // Defense Tier label + 4-pip tier bar inside the node.
   ctx.save();
   ctx.fillStyle = COLORS.textPrimary;
@@ -356,7 +395,7 @@ function drawNode(
   }
   ctx.restore();
 
-  // Top status badge (FLIPPED / BATTLE SITE / INTERVENE).
+  // Top status badge (FLIPPED / BATTLE SITE / INTERVENE + Chronal Scar).
   if (isFlipped) {
     drawPillBadge(
       ctx,
@@ -367,31 +406,48 @@ function drawNode(
       COLORS.flippedRingOuter,
     );
   } else if (overlay.viewMode === 'past_mutable' && eligibleInfo) {
-    const label = eligibleInfo.hasHistoricalBattle ? 'BATTLE SITE' : 'INTERVENE';
+    const scarCount = overlay.scarCountsByNode?.get(node.id) ?? eligibleInfo.scarCount ?? 0;
+    const scarSuffix = scarCount > 0 ? ` · ${scarCount + 1}x` : '';
+    const label = `${eligibleInfo.hasHistoricalBattle ? 'BATTLE SITE' : 'INTERVENE'}${scarSuffix}`;
     const color = eligibleInfo.hasHistoricalBattle
       ? COLORS.battleSiteRing
       : COLORS.eligibleRing;
     drawPillBadge(ctx, x, y - STRATEGIC_NODE_RADIUS - 20, label, color, color);
   }
 
-  // Bottom labels: Node Name + Fleet Count.
+  // Bottom labels: Node Name + Fleet Count + Production Queue + Tags.
   ctx.save();
   ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   ctx.fillStyle = COLORS.textPrimary;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  ctx.fillText(node.name, x, y + STRATEGIC_NODE_RADIUS + 10);
+  const hqSuffix = node.isHomeworld ? ' [HQ]' : '';
+  const relaySuffix = node.isChronoRelay ? ' [R]' : '';
+  const anchorSuffix = node.isAnchored ? ' [A]' : '';
+  ctx.fillText(
+    `${node.name}${hqSuffix}${relaySuffix}${anchorSuffix}`,
+    x,
+    y + STRATEGIC_NODE_RADIUS + 9,
+  );
 
   const ownerTag =
     node.owner === 'player'
-      ? 'Hegemony'
-      : node.owner === 'minor'
-        ? 'Minor'
-        : 'Neutral';
-  const fleetLabel = `${ownerTag} | Fleet: ${node.fleet.length}`;
+      ? state.playerFaction === 'vanguard'
+        ? 'Vanguard'
+        : 'Hegemony'
+      : node.owner === 'rival'
+        ? 'Rival'
+        : node.owner === 'minor'
+          ? 'Minor'
+          : 'Neutral';
+  const queueTag =
+    node.productionQueue.length > 0 ? ` | Q:${node.productionQueue.length}` : '';
+  const unmooredTag = node.fleet.some((u) => u.unmoored) ? ' | !UNMOORED' : '';
+  const stunTag = node.paradoxStunTurns > 0 ? ' | !STUN' : '';
+  const fleetLabel = `${ownerTag} | Fleet: ${node.fleet.length}${queueTag}${unmooredTag}${stunTag}`;
   ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   ctx.fillStyle = COLORS.textSecondary;
-  ctx.fillText(fleetLabel, x, y + STRATEGIC_NODE_RADIUS + 26);
+  ctx.fillText(fleetLabel, x, y + STRATEGIC_NODE_RADIUS + 25);
   ctx.restore();
 }
 
@@ -460,7 +516,7 @@ export function renderStrategicCanvas(
     const node = state.nodes[nodeId];
     const pos = STRATEGIC_NODE_LAYOUT[nodeId];
     if (!node || !pos) continue;
-    drawNode(ctx, node, pos.x, pos.y, overlay, eligibleMap.get(nodeId));
+    drawNode(ctx, state, node, pos.x, pos.y, overlay, eligibleMap.get(nodeId));
   }
 
   drawViewModeWatermark(ctx, state, overlay);

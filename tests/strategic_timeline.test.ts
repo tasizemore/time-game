@@ -1,31 +1,47 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_STRATEGIC_CONFIG } from '../data/strategicConfig';
+import {
+  DEFAULT_STRATEGIC_CONFIG,
+  SANDBOX_SIX_NODE_CONFIG,
+} from '../data/strategicConfig';
 import {
   createStrategicGame,
   resolveBattleStub,
 } from '../src/sim/strategic/index';
 
 describe('Headless Strategic Timeline Engine', () => {
-  it('initializes a connected 6-node graph with 1 player, 3 neutral, and 2 minor nodes', () => {
-    const game = createStrategicGame({ seed: 12345 });
-    const state = game.getPresentState();
+  it('initializes the 6-node sandbox graph and 9-node default campaign graph cleanly', () => {
+    const sandbox = createStrategicGame({
+      seed: 12345,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
+    const sState = sandbox.getPresentState();
+    expect(sState.turn).toBe(1);
+    expect(sState.nodeOrder).toHaveLength(6);
+    expect(
+      sState.nodeOrder.filter((id) => sState.nodes[id]!.owner === 'player'),
+    ).toHaveLength(1);
+    expect(
+      sState.nodeOrder.filter((id) => sState.nodes[id]!.owner === 'neutral'),
+    ).toHaveLength(3);
+    expect(
+      sState.nodeOrder.filter((id) => sState.nodes[id]!.owner === 'minor'),
+    ).toHaveLength(2);
 
-    expect(state.turn).toBe(1);
-    expect(state.nodeOrder).toHaveLength(6);
-
-    const nodes = state.nodeOrder.map((id) => state.nodes[id]!);
-    const playerNodes = nodes.filter((n) => n.owner === 'player');
-    const neutralNodes = nodes.filter((n) => n.owner === 'neutral');
-    const minorNodes = nodes.filter((n) => n.owner === 'minor');
-
-    expect(playerNodes).toHaveLength(1);
-    expect(playerNodes[0]?.id).toBe('hegemony_home');
-    expect(neutralNodes).toHaveLength(3);
-    expect(minorNodes).toHaveLength(2);
+    const campaign = createStrategicGame({ seed: 12345 });
+    const cState = campaign.getPresentState();
+    expect(cState.nodeOrder).toHaveLength(9);
+    expect(
+      cState.nodeOrder.filter((id) => cState.nodes[id]!.owner === 'rival'),
+    ).toHaveLength(1);
+    expect(cState.nodes['hegemony_home']!.isHomeworld).toBe(true);
+    expect(cState.nodes['rival_home']!.isHomeworld).toBe(true);
   });
 
   it('(a) upgrades an uncontested Minor Faction node every 2 turns to reach Tier 4 by turn 8', () => {
-    const game = createStrategicGame({ seed: 42 });
+    const game = createStrategicGame({
+      seed: 42,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
 
     const observedTiersByTurn: Record<number, number> = {
       1: game.getPresentState().nodes['minor_bastion']!.defenseTier,
@@ -49,10 +65,21 @@ describe('Headless Strategic Timeline Engine', () => {
     expect(observedTiersByTurn[9]).toBe(4);
   });
 
-  it('(b) sends a modern strike force back to turn 2 to defeat the Tier 1 outpost and flip present ownership', () => {
-    const game = createStrategicGame({ seed: 99 });
+  it('(b) builds a Dreadnought (3T), projects it back to Turn 2, defeats Tier 1 outpost, and flips present ownership', () => {
+    const game = createStrategicGame({
+      seed: 99,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
 
-    // Advance from Turn 1 to Turn 8 without intervening.
+    // Advance to Turn 5, queue a 3-turn Dreadnought, then advance to Turn 8 when it finishes.
+    while (game.getCurrentTurn() < 5) {
+      game.advanceTurn();
+    }
+    const prodResult = game.produceUnit('hegemony_home', 'dreadnought');
+    expect(prodResult.ok).toBe(true);
+    if (!prodResult.ok) return;
+    expect(prodResult.job?.turnsRemaining).toBe(3);
+
     while (game.getCurrentTurn() < 8) {
       game.advanceTurn();
     }
@@ -62,16 +89,13 @@ describe('Headless Strategic Timeline Engine', () => {
     expect(preJumpTurn8.nodes['minor_bastion']!.owner).toBe('minor');
     expect(preJumpTurn8.nodes['minor_bastion']!.defenseTier).toBe(4);
 
-    // Produce a modern Dreadnought in the present (Turn 8).
-    const prodResult = game.produceUnit('hegemony_home', 'dreadnought');
-    expect(prodResult.ok).toBe(true);
-    if (!prodResult.ok) {
-      return;
-    }
-    const dreadnought = prodResult.unit;
+    const dreadnought = preJumpTurn8.nodes['hegemony_home']!.fleet.find(
+      (u) => u.archetype === 'dreadnought',
+    )!;
+    expect(dreadnought).toBeDefined();
 
     // Verify this single Dreadnought (power 60) would lose against Turn 8's Tier 4 fortress (110 + 8 = 118).
-    const minorTurn8Node = game.getPresentState().nodes['minor_bastion']!;
+    const minorTurn8Node = preJumpTurn8.nodes['minor_bastion']!;
     const hypotheticalPresentBattle = resolveBattleStub({
       turn: 8,
       nodeId: 'minor_bastion',
@@ -81,13 +105,13 @@ describe('Headless Strategic Timeline Engine', () => {
       defenderOwner: 'minor',
       defenderTier: minorTurn8Node.defenseTier,
       defenderStaticPower:
-        DEFAULT_STRATEGIC_CONFIG.defenseTierPower[minorTurn8Node.defenseTier],
+        SANDBOX_SIX_NODE_CONFIG.defenseTierPower[minorTurn8Node.defenseTier],
       defenderUnits: minorTurn8Node.fleet,
     });
     expect(hypotheticalPresentBattle.winner).toBe('minor');
 
-    const alloyBeforeJump = game.getPresentState().alloy;
-    const chronoBeforeJump = game.getPresentState().chronoCharge;
+    const alloyBeforeJump = preJumpTurn8.alloy;
+    const chronoBeforeJump = preJumpTurn8.chronoCharge;
     const turn3AlloyBeforeJump = game.getTurnRecord(3)!.startSnapshot.alloy;
 
     // Project the Dreadnought back to Turn 2 (6 turns back, mass 5 => cost = 5 * 6 * 2 = 60).
@@ -105,7 +129,7 @@ describe('Headless Strategic Timeline Engine', () => {
     const expectedCost =
       dreadnought.mass *
       (8 - 2) *
-      DEFAULT_STRATEGIC_CONFIG.chronoCostPerMassPerTurn;
+      SANDBOX_SIX_NODE_CONFIG.chronoCostPerMassPerTurn;
     expect(jumpResult.intervention.chronoCost).toBe(expectedCost);
 
     // Turn 2 battle resolved against the Tier 1 outpost and won.
@@ -115,9 +139,6 @@ describe('Headless Strategic Timeline Engine', () => {
     expect(turn2Battle.winner).toBe('player');
     expect(turn2Battle.ownershipFlipped).toBe(true);
 
-    // Start-of-turn snapshot causality:
-    // Turn 2 startSnapshot remains pre-battle ('minor', Tier 1), while Turn 2's victory
-    // prevents Turn 2's end-of-turn Minor upgrade and already grants Turn 2's Alloy income into Turn 3.
     const turn2Record = game.getTurnRecord(2)!;
     expect(turn2Record.startSnapshot.nodes['minor_bastion']!.owner).toBe('minor');
     expect(turn2Record.startSnapshot.nodes['minor_bastion']!.defenseTier).toBe(1);
@@ -126,48 +147,46 @@ describe('Headless Strategic Timeline Engine', () => {
     expect(turn3Record.startSnapshot.nodes['minor_bastion']!.owner).toBe('player');
     expect(turn3Record.startSnapshot.nodes['minor_bastion']!.defenseTier).toBe(1);
     expect(turn3Record.startSnapshot.alloy).toBe(
-      turn3AlloyBeforeJump + DEFAULT_STRATEGIC_CONFIG.nodes.find((n) => n.id === 'minor_bastion')!.alloyIncome,
+      turn3AlloyBeforeJump +
+        SANDBOX_SIX_NODE_CONFIG.nodes.find((n) => n.id === 'minor_bastion')!
+          .alloyIncome,
     );
 
-    // Present (Turn 8) verification:
     const postJumpPresent = game.getPresentState();
-    // 1. Chrono-Charge deducted cleanly.
     expect(postJumpPresent.chronoCharge).toBe(chronoBeforeJump - expectedCost);
-    // 2. Sent unit removed from hegemony_home in the present.
-    const homeUnitIds = postJumpPresent.nodes['hegemony_home']!.fleet.map(
-      (u) => u.id,
-    );
-    expect(homeUnitIds).not.toContain(dreadnought.id);
-    // 3. Target node is player-owned in the present (never turtled to Tier 4) and holds surviving strike force.
+    expect(
+      postJumpPresent.nodes['hegemony_home']!.fleet.map((u) => u.id),
+    ).not.toContain(dreadnought.id);
+
     const capturedNode = postJumpPresent.nodes['minor_bastion']!;
     expect(capturedNode.owner).toBe('player');
     expect(capturedNode.defenseTier).toBe(1);
     expect(capturedNode.fleet).toHaveLength(1);
     expect(capturedNode.fleet[0]?.projectedFromTurn).toBe(8);
-    // 4. Recalculated Alloy income across Turns 2..7 (6 completed turns * 15 Alloy = +90 Alloy).
-    expect(postJumpPresent.alloy).toBe(alloyBeforeJump + 6 * capturedNode.alloyIncome);
-    // 5. The other untouched Minor Faction node still reached Tier 4 by Turn 8.
+    expect(postJumpPresent.alloy).toBe(
+      alloyBeforeJump + 6 * capturedNode.alloyIncome,
+    );
     expect(postJumpPresent.nodes['minor_citadel']!.owner).toBe('minor');
     expect(postJumpPresent.nodes['minor_citadel']!.defenseTier).toBe(4);
   });
 
   it('(c) rejects jumping past the 8-turn event horizon cleanly without mutating state', () => {
-    const game = createStrategicGame({ seed: 777 });
+    const game = createStrategicGame({
+      seed: 777,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
 
-    // Advance to Turn 9: Turn 1 is exactly 8 turns back (9 - 1 = 8) and still mutable.
     while (game.getCurrentTurn() < 9) {
       game.advanceTurn();
     }
     expect(game.isTurnMutable(1)).toBe(true);
     expect(game.isTurnCrystallized(1)).toBe(false);
 
-    // Advance to Turn 10: Turn 1 is now 9 turns back (10 - 1 = 9 > 8) and crystallized.
     game.advanceTurn();
     expect(game.getCurrentTurn()).toBe(10);
     expect(game.isTurnCrystallized(1)).toBe(true);
     expect(game.isTurnMutable(1)).toBe(false);
 
-    // Last 8 past turns (Turns 2..9) remain mutable.
     for (let t = 2; t <= 9; t += 1) {
       expect(game.isTurnMutable(t)).toBe(true);
       expect(game.isTurnCrystallized(t)).toBe(false);
@@ -188,33 +207,37 @@ describe('Headless Strategic Timeline Engine', () => {
       expect(failedJump.error).toBe('PAST_EVENT_HORIZON');
     }
 
-    // State and historical snapshots remain completely untouched.
     expect(game.getPresentState()).toEqual(beforePresent);
     expect(game.getAllTurnRecords()).toEqual(beforeRecords);
   });
 
   it('re-simulates identically across two engines with the same deterministic seed', () => {
     const runScenario = () => {
-      const engine = createStrategicGame({ seed: 20261211 });
-      engine.advanceTurn(); // -> Turn 2
+      const engine = createStrategicGame({
+        seed: 20261211,
+        config: SANDBOX_SIX_NODE_CONFIG,
+      });
       engine.produceUnit('hegemony_home', 'frigate');
-      engine.advanceTurn(); // -> Turn 3
+      engine.advanceTurn(); // -> Turn 2 (frigate finishes)
       const homeFleet = engine.getPresentState().nodes['hegemony_home']!.fleet;
       engine.dispatchFleet(
         'hegemony_home',
         'neutral_alpha',
         homeFleet.map((u) => u.id),
       );
-      while (engine.getCurrentTurn() < 8) {
+      engine.advanceTurn(); // -> Turn 3 (captures neutral_alpha)
+      engine.produceUnit('hegemony_home', 'cruiser');
+      while (engine.getCurrentTurn() < 6) {
         engine.advanceTurn();
       }
-      const cruiser = engine.produceUnit('hegemony_home', 'cruiser');
-      const cruiser2 = engine.produceUnit('hegemony_home', 'cruiser');
-      if (cruiser.ok && cruiser2.ok) {
+      const cruiser = engine
+        .getPresentState()
+        .nodes['hegemony_home']!.fleet.find((u) => u.archetype === 'cruiser');
+      if (cruiser) {
         engine.intervene({
           targetTurn: 2,
           targetNodeId: 'minor_citadel',
-          unitIds: [cruiser.unit.id, cruiser2.unit.id],
+          unitIds: [cruiser.id],
         });
       }
       return {
@@ -230,7 +253,10 @@ describe('Headless Strategic Timeline Engine', () => {
   });
 
   it('combines locked original Turn T attackers with projected reinforcements to overturn a past defeat', () => {
-    const game = createStrategicGame({ seed: 31415 });
+    const game = createStrategicGame({
+      seed: 31415,
+      config: SANDBOX_SIX_NODE_CONFIG,
+    });
     game.advanceTurn(); // -> Turn 2
 
     // On Turn 2, send a lone Frigate (power 12) against neutral_alpha (Tier 1 = 15 + Militia 8 = 23) -> doomed defeat.
@@ -244,28 +270,29 @@ describe('Headless Strategic Timeline Engine', () => {
     expect(game.getTurnRecord(2)!.battles[0]?.winner).toBe('neutral');
     expect(game.getPresentState().nodes['neutral_alpha']!.owner).toBe('neutral');
 
+    // Queue a 2-turn Cruiser on Turn 4 -> finishes by Turn 6.
+    game.advanceTurn(); // -> Turn 4
+    const cruiserRes = game.produceUnit('hegemony_home', 'cruiser');
+    expect(cruiserRes.ok).toBe(true);
     while (game.getCurrentTurn() < 6) {
       game.advanceTurn();
     }
 
-    // Build a Cruiser on Turn 6 (power 28) and project it back into Turn 2's battle at neutral_alpha.
-    const cruiserRes = game.produceUnit('hegemony_home', 'cruiser');
-    expect(cruiserRes.ok).toBe(true);
-    if (!cruiserRes.ok) {
-      return;
-    }
+    const cruiser = game
+      .getPresentState()
+      .nodes['hegemony_home']!.fleet.find((u) => u.archetype === 'cruiser')!;
+    expect(cruiser).toBeDefined();
 
     const rewriteRes = game.intervene({
       targetTurn: 2,
       targetNodeId: 'neutral_alpha',
-      unitIds: [cruiserRes.unit.id],
+      unitIds: [cruiser.id],
     });
     expect(rewriteRes.ok).toBe(true);
     if (!rewriteRes.ok) {
       return;
     }
 
-    // Combined power (12 + 28 = 40 > 23) flips Turn 2's defeat into a victory, saving the original Frigate too!
     const rewrittenBattle = rewriteRes.targetTurnBattles[0]!;
     expect(rewrittenBattle.attackerPower).toBe(40);
     expect(rewrittenBattle.winner).toBe('player');

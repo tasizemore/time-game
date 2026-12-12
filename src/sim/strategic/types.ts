@@ -1,8 +1,19 @@
-export type FactionId = 'player' | 'neutral' | 'minor';
+export type FactionId = 'player' | 'rival' | 'neutral' | 'minor';
+
+export type MajorFactionId = 'hegemony' | 'vanguard';
+
+export type MatchStatus = 'ongoing' | 'player_victory' | 'player_defeat';
 
 export type DefenseTier = 1 | 2 | 3 | 4;
 
-export type UnitArchetypeId = 'militia' | 'frigate' | 'cruiser' | 'dreadnought';
+export type UnitArchetypeId =
+  | 'militia'
+  | 'frigate'
+  | 'cruiser'
+  | 'dreadnought'
+  | 'raider'
+  | 'interceptor'
+  | 'phase_cruiser';
 
 export interface UnitArchetypeConfig {
   id: UnitArchetypeId;
@@ -10,12 +21,40 @@ export interface UnitArchetypeConfig {
   power: number;
   mass: number;
   alloyCost: number;
+  buildTurns: number;
+  borrowChronoCost?: number;
+}
+
+export interface FactionProfileConfig {
+  id: MajorFactionId;
+  name: string;
+  homeworldName: string;
+  buildableArchetypes: UnitArchetypeId[];
+  borrowableArchetypes: UnitArchetypeId[];
+  initialHomeFleet: UnitArchetypeId[];
+  canDeployChronalAnchor: boolean;
+  canBorrowFromFuture: boolean;
+  shallowHorizonTurns: number;
+  deepJumpPenaltyPerTurn: number;
+}
+
+export interface TemporalDebtEntry {
+  id: string;
+  archetype: UnitArchetypeId;
+  borrowedUnitId: string;
+  originNodeId: string;
+  borrowedTurn: number;
+  dueTurn: number;
+  chronoCostPaid: number;
+  status: 'active' | 'repaid' | 'defaulted';
 }
 
 export interface MapNodeConfig {
   id: string;
   name: string;
   owner: FactionId;
+  isHomeworld?: boolean;
+  isChronoRelay?: boolean;
   defenseTier: DefenseTier;
   alloyIncome: number;
   chronoIncome: number;
@@ -25,11 +64,21 @@ export interface MapNodeConfig {
 
 export interface StrategicConfig {
   startingAlloy: number;
+  startingRivalAlloy?: number;
   startingChronoCharge: number;
   chronoCostPerMassPerTurn: number;
   eventHorizonTurns: number;
   minorUpgradeIntervalTurns: number;
   maxDefenseTier: DefenseTier;
+  maxProductionQueuePerNode: number;
+  defaultPlayerFaction?: MajorFactionId;
+  factionProfiles?: Record<MajorFactionId, FactionProfileConfig>;
+  debtRepaymentTurns?: number;
+  maxActiveTemporalDebts?: number;
+  anchorAlloyCost?: number;
+  anchorChronoCost?: number;
+  anchorLaunchDiscount?: number;
+  unmooredStatMultiplier?: number;
   defenseTierPower: Record<DefenseTier, number>;
   unitArchetypes: Record<UnitArchetypeId, UnitArchetypeConfig>;
   nodes: MapNodeConfig[];
@@ -42,7 +91,20 @@ export interface UnitInstance {
   power: number;
   mass: number;
   createdTurn: number;
+  movedThisTurn: boolean;
+  unmoored?: boolean;
+  isBorrowed?: boolean;
+  borrowedDebtId?: string;
   projectedFromTurn?: number;
+}
+
+export interface ProductionJob {
+  id: string;
+  archetype: UnitArchetypeId;
+  owner: FactionId;
+  turnsRemaining: number;
+  totalTurns: number;
+  costPaid: number;
 }
 
 export interface StrategicNodeState {
@@ -50,10 +112,15 @@ export interface StrategicNodeState {
   name: string;
   neighbors: string[];
   owner: FactionId;
+  isHomeworld: boolean;
+  isChronoRelay: boolean;
+  isAnchored: boolean;
+  paradoxStunTurns: number;
   defenseTier: DefenseTier;
   alloyIncome: number;
   chronoIncome: number;
   fleet: UnitInstance[];
+  productionQueue: ProductionJob[];
   /** Counts completed turns held continuously by the Minor Faction for turtling upgrades. */
   minorTurnsHeld: number;
 }
@@ -68,8 +135,13 @@ export interface PendingAttack {
 
 export interface StrategicState {
   turn: number;
+  playerFaction: MajorFactionId;
   alloy: number;
+  rivalAlloy: number;
   chronoCharge: number;
+  chronoIncomePenaltyTurns: number;
+  temporalDebts: TemporalDebtEntry[];
+  matchStatus: MatchStatus;
   nodes: Record<string, StrategicNodeState>;
   nodeOrder: string[];
   pendingAttacks: PendingAttack[];
@@ -116,10 +188,31 @@ export type TurnCommand =
       archetype: UnitArchetypeId;
     }
   | {
+      type: 'cancel_production';
+      nodeId: string;
+      jobId: string;
+    }
+  | {
       type: 'dispatch_fleet';
       fromNodeId: string;
       toNodeId: string;
       unitIds: string[];
+    }
+  | {
+      type: 'deploy_anchor';
+      nodeId: string;
+      alloyCost: number;
+      chronoCost: number;
+    }
+  | {
+      type: 'borrow_from_future';
+      nodeId: string;
+      archetype: UnitArchetypeId;
+    }
+  | {
+      type: 'repay_temporal_debt';
+      debtId: string;
+      unitId: string;
     }
   | {
       type: 'temporal_departure';
@@ -138,6 +231,12 @@ export interface TacticalOutcomeOverride {
   expectedAttackerIds?: string[];
   expectedDefenderIds?: string[];
   expectedDefenderTier?: DefenseTier;
+}
+
+export interface BattleOverrideRecord {
+  nodeId: string;
+  attackerOwner: FactionId;
+  tacticalOutcome: TacticalOutcomeOverride;
 }
 
 export interface TemporalInterventionRecord {
@@ -159,6 +258,7 @@ export interface TurnRecord {
   startSnapshot: StrategicState;
   commands: TurnCommand[];
   interventions: TemporalInterventionRecord[];
+  battleOverrides?: BattleOverrideRecord[];
   battles: BattleRecord[];
   crystallized: boolean;
 }
@@ -169,12 +269,54 @@ export type ActionErrorCode =
   | 'NODE_ALREADY_PLAYER_OWNED'
   | 'NOT_ADJACENT'
   | 'INVALID_UNIT_SELECTION'
+  | 'UNIT_ALREADY_MOVED'
+  | 'UNIT_UNMOORED'
   | 'INSUFFICIENT_ALLOY'
+  | 'PRODUCTION_QUEUE_FULL'
+  | 'PRODUCTION_JOB_NOT_FOUND'
+  | 'NODE_ALREADY_ANCHORED'
   | 'INSUFFICIENT_CHRONO_CHARGE'
   | 'INVALID_TARGET_TURN'
   | 'PAST_EVENT_HORIZON'
   | 'CRYSTALLIZED_TURN'
-  | 'CAUSAL_PARADOX';
+  | 'HOMEWORLD_ANCHORED'
+  | 'MATCH_FINISHED'
+  | 'TURN_RESOLUTION_PENDING'
+  | 'NO_PENDING_BATTLE'
+  | 'CAUSAL_PARADOX'
+  | 'FACTION_ABILITY_LOCKED'
+  | 'INVALID_ARCHETYPE_FOR_FACTION'
+  | 'MAX_TEMPORAL_DEBTS_REACHED'
+  | 'DEBT_NOT_FOUND'
+  | 'CANNOT_REPAY_WITH_BORROWED_UNIT';
+
+export interface PendingTurnBattle {
+  id: string;
+  turn: number;
+  nodeId: string;
+  nodeName: string;
+  attackerOwner: FactionId;
+  defenderOwner: FactionId;
+  defenderTier: DefenseTier;
+  defenderStaticPower: number;
+  attackerUnits: UnitInstance[];
+  injectedUnits: UnitInstance[];
+  defenderUnits: UnitInstance[];
+  seed: number;
+  autoResolvePreview: BattleRecord;
+}
+
+export type TurnResolutionStepResult =
+  | {
+      status: 'awaiting_battle';
+      battle: PendingTurnBattle;
+      state: StrategicState;
+    }
+  | {
+      status: 'completed';
+      battles: BattleRecord[];
+      state: StrategicState;
+    };
 
 export type ActionResult<T> =
   | ({ ok: true } & T)
@@ -191,10 +333,101 @@ export interface TemporalInterventionRequest {
   tacticalOutcome?: TacticalOutcomeOverride;
 }
 
+export interface CausalDisruption {
+  turn: number;
+  commandType: TurnCommand['type'];
+  nodeId?: string;
+  status: 'skipped' | 'clamped';
+  reason: string;
+}
+
+export interface GrandfatherParadoxEvent {
+  consumedUnitId: string;
+  injectedUnitId: string;
+  archetype: UnitArchetypeId;
+  survivedInPresent: boolean;
+  reason: string;
+}
+
+export interface RippleBattleChange {
+  turn: number;
+  nodeId: string;
+  nodeName: string;
+  kind: 'rewritten_target' | 'new_battle' | 'altered_battle' | 'prevented_battle';
+  attackerOwner: FactionId;
+  defenderOwner: FactionId;
+  previousWinner?: FactionId;
+  newWinner?: FactionId;
+  ownershipFlipped: boolean;
+  foughtTactically: boolean;
+}
+
+export interface TurnRippleTrace {
+  turn: number;
+  battleChanges: RippleBattleChange[];
+  ownershipChanges: Array<{
+    nodeId: string;
+    nodeName: string;
+    ownerBefore: FactionId;
+    ownerAfter: FactionId;
+  }>;
+  disruptedCommands: CausalDisruption[];
+}
+
+export interface RippleEconomyBreakdown {
+  chronoSpentOnJump: number;
+  passiveChronoGainDelta: number;
+  netChronoDelta: number;
+  productionSpendDelta: number;
+  passiveAlloyGainDelta: number;
+  netAlloyDelta: number;
+}
+
+export interface InterventionCostBreakdown {
+  turnsBack: number;
+  totalMass: number;
+  baseChronoCost: number;
+  depthMultiplier: number;
+  scarCount: number;
+  scarMultiplier: number;
+  anchorDiscountApplied: boolean;
+  chronoCost: number;
+}
+
+export interface PendingCascadeBattle extends PendingTurnBattle {
+  reason: 'new_battle' | 'altered_forces';
+  previousWinner?: FactionId;
+}
+
 export interface TemporalInterventionSuccess {
   intervention: TemporalInterventionRecord;
   targetTurnBattles: BattleRecord[];
   presentState: StrategicState;
+  ripple: TimelineRippleSummary;
+}
+
+export type CascadeResolutionStepResult =
+  | {
+      status: 'awaiting_cascade_battle';
+      battle: PendingCascadeBattle;
+      currentSimTurn: number;
+    }
+  | {
+      status: 'completed';
+      result: TemporalInterventionSuccess;
+      ripple: TimelineRippleSummary;
+    };
+
+export interface InterventionRipplePreview {
+  cost: InterventionCostBreakdown;
+  targetBattlePreview: BattleRecord;
+  unfavorableBattleShifts: RippleBattleChange[];
+  allBattleChanges: RippleBattleChange[];
+  disruptedCommands: CausalDisruption[];
+  paradoxRiskUnitIds: string[];
+  projectedAlloyDelta: number;
+  projectedChronoDelta: number;
+  projectedFlippedNodeIds: string[];
 }
 
 export interface EligibleInterventionTarget {
@@ -202,6 +435,7 @@ export interface EligibleInterventionTarget {
   owner: FactionId;
   defenseTier: DefenseTier;
   hasHistoricalBattle: boolean;
+  scarCount?: number;
 }
 
 export interface PreparedIntervention {
@@ -212,6 +446,11 @@ export interface PreparedIntervention {
   targetNodeName: string;
   turnsBack: number;
   totalMass: number;
+  baseChronoCost: number;
+  depthMultiplier: number;
+  scarCount: number;
+  scarMultiplier: number;
+  anchorDiscountApplied: boolean;
   chronoCost: number;
   consumedUnitIds: string[];
   originalAttackers: UnitInstance[];
@@ -243,4 +482,10 @@ export interface TimelineRippleSummary {
   chronoDelta: number;
   flippedNodeIds: string[];
   nodeDiffs: NodeRippleDiff[];
+  chronoSpent: number;
+  scarMultiplier: number;
+  anchorDiscountApplied: boolean;
+  turnTraces: TurnRippleTrace[];
+  paradoxEvents: GrandfatherParadoxEvent[];
+  economyBreakdown: RippleEconomyBreakdown;
 }

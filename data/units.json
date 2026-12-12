@@ -35,6 +35,42 @@
     "shape": "rectangle",
     "isStatic": false
   },
+  "strike_raider": {
+    "id": "strike_raider",
+    "name": "Vanguard Raider",
+    "maxHp": 72,
+    "speed": 185,
+    "radius": 10,
+    "range": 145,
+    "damage": 11,
+    "fireCooldownTicks": 24,
+    "shape": "diamond",
+    "isStatic": false
+  },
+  "pulse_interceptor": {
+    "id": "pulse_interceptor",
+    "name": "Vanguard Interceptor",
+    "maxHp": 210,
+    "speed": 145,
+    "radius": 15,
+    "range": 225,
+    "damage": 28,
+    "fireCooldownTicks": 30,
+    "shape": "diamond",
+    "isStatic": false
+  },
+  "phase_cruiser": {
+    "id": "phase_cruiser",
+    "name": "Vanguard Phase Cruiser",
+    "maxHp": 410,
+    "speed": 112,
+    "radius": 20,
+    "range": 255,
+    "damage": 52,
+    "fireCooldownTicks": 38,
+    "shape": "diamond",
+    "isStatic": false
+  },
   "defense_turret": {
     "id": "defense_turret",
     "name": "Static Defense Turret",

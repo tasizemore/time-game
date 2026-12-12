@@ -40,6 +40,7 @@ function createUnit(
     x: number;
     y: number;
     facing: number;
+    unmoored?: boolean;
   },
   team: TeamId,
   origin: TacticalUnit['origin'],
@@ -54,6 +55,9 @@ function createUnit(
 
   const x = clamp(spec.x, def.radius, mapWidth - def.radius);
   const y = clamp(spec.y, def.radius, mapHeight - def.radius);
+  const unmoored = Boolean(spec.unmoored);
+  const maxHp = unmoored ? Math.max(1, Math.round(def.maxHp * 0.65)) : def.maxHp;
+  const damage = unmoored ? Math.max(1, Math.round(def.damage * 0.65)) : def.damage;
 
   return {
     id: spec.id,
@@ -63,16 +67,17 @@ function createUnit(
     x,
     y,
     facing: spec.facing,
-    hp: def.maxHp,
-    maxHp: def.maxHp,
+    hp: maxHp,
+    maxHp,
     radius: def.radius,
     speed: def.speed,
     range: def.range,
-    damage: def.damage,
+    damage,
     fireCooldownTicks: def.fireCooldownTicks,
     cooldownTicks: 0,
     shape: def.shape,
     isStatic: def.isStatic,
+    unmoored,
     alive: true,
     order: { type: 'idle' },
   };
@@ -133,11 +138,18 @@ function evaluateOutcome(state: TacticalState): BattleOutcome | null {
     return null;
   }
 
-  // Ties (simultaneous mutual wipe) hold for the defender ('enemy').
-  const winner: TeamId =
-    survivingEnemyUnitIds.length === 0 && survivingPlayerUnitIds.length > 0
-      ? 'player'
-      : 'enemy';
+  // Ties (simultaneous mutual wipe) hold for the fortified defenderTeam.
+  let winner: TeamId;
+  if (survivingEnemyUnitIds.length === 0 && survivingPlayerUnitIds.length > 0) {
+    winner = 'player';
+  } else if (
+    survivingPlayerUnitIds.length === 0 &&
+    survivingEnemyUnitIds.length > 0
+  ) {
+    winner = 'enemy';
+  } else {
+    winner = state.defenderTeam;
+  }
 
   const survivingUnitIds =
     winner === 'player' ? survivingPlayerUnitIds : survivingEnemyUnitIds;
@@ -180,6 +192,7 @@ export function initTacticalBattle(
           x: spec.x,
           y: spec.y,
           facing: spec.facing ?? 0,
+          unmoored: spec.unmoored,
         },
         'player',
         'original',
@@ -199,6 +212,7 @@ export function initTacticalBattle(
           x: spec.x,
           y: spec.y,
           facing: spec.facing ?? Math.PI,
+          unmoored: spec.unmoored,
         },
         'enemy',
         'original',
@@ -227,6 +241,7 @@ export function initTacticalBattle(
           x: spawn.x,
           y: spawn.y,
           facing: spawn.facing,
+          unmoored: spec.unmoored,
         },
         'player',
         'injected',
@@ -245,6 +260,7 @@ export function initTacticalBattle(
     label: record.label,
     tick: 0,
     tickRate: TACTICAL_TICK_RATE,
+    defenderTeam: record.defenderTeam ?? 'enemy',
     mapWidth: record.mapWidth,
     mapHeight: record.mapHeight,
     rngState: normalizeSeed(record.seed ?? DEFAULT_RNG_SEED),

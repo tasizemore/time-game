@@ -2,9 +2,12 @@ export type TacticalArchetypeId =
   | 'light_corvette'
   | 'heavy_cruiser'
   | 'dreadnought'
+  | 'strike_raider'
+  | 'pulse_interceptor'
+  | 'phase_cruiser'
   | 'defense_turret';
 
-export type UnitShape = 'triangle' | 'rectangle' | 'square';
+export type UnitShape = 'triangle' | 'rectangle' | 'square' | 'diamond';
 
 export type TeamId = 'player' | 'enemy';
 
@@ -38,6 +41,7 @@ export interface DeployedUnitSpec {
   x: number;
   y: number;
   facing?: number;
+  unmoored?: boolean;
 }
 
 export interface InjectedUnitSpec {
@@ -47,12 +51,14 @@ export interface InjectedUnitSpec {
   y?: number;
   /** Map edge where future reinforcements arrive at t = 0. Defaults to 'left'. */
   entryEdge?: EntryEdge;
+  unmoored?: boolean;
 }
 
 export interface BattleRecord {
   id: string;
   label: string;
   seed?: number;
+  defenderTeam?: TeamId;
   mapWidth: number;
   mapHeight: number;
   originalDeployment: {
@@ -94,6 +100,7 @@ export interface TacticalUnit {
   cooldownTicks: number;
   shape: UnitShape;
   isStatic: boolean;
+  unmoored: boolean;
   alive: boolean;
   order: UnitOrder;
 }
@@ -125,6 +132,7 @@ export interface TacticalState {
   label: string;
   tick: number;
   tickRate: number;
+  defenderTeam: TeamId;
   mapWidth: number;
   mapHeight: number;
   rngState: number;

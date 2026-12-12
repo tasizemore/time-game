@@ -6,9 +6,11 @@ import type {
   TacticalBattleRecord,
 } from '../tactical/types';
 import type {
+  PendingTurnBattle,
   PreparedIntervention,
   TacticalOutcomeOverride,
   UnitArchetypeId,
+  UnitInstance,
 } from './types';
 
 export const INTERVENTION_BATTLE_WIDTH = 960;
@@ -28,6 +30,12 @@ export function mapStrategicToTacticalArchetype(
       return 'heavy_cruiser';
     case 'dreadnought':
       return 'dreadnought';
+    case 'raider':
+      return 'strike_raider';
+    case 'interceptor':
+      return 'pulse_interceptor';
+    case 'phase_cruiser':
+      return 'phase_cruiser';
   }
 }
 
@@ -63,6 +71,7 @@ export function buildTacticalBattleRecord(
         x: 185 + col * 36 + (row % 2 === 0 ? 0 : 18),
         y: distributeY(row, rowsInCol, 130, 410),
         facing: 0,
+        unmoored: Boolean(unit.unmoored),
       };
     },
   );
@@ -94,6 +103,7 @@ export function buildTacticalBattleRecord(
       x: 665 - col * 34,
       y: distributeY(row, rowsInCol, 145, 395),
       facing: Math.PI,
+      unmoored: Boolean(unit.unmoored),
     });
   });
 
@@ -104,6 +114,7 @@ export function buildTacticalBattleRecord(
       archetype: mapStrategicToTacticalArchetype(unit.archetype),
       entryEdge: 'left',
       y: distributeY(index, prepared.injectedUnits.length, 140, 400),
+      unmoored: Boolean(unit.unmoored),
     }),
   );
 
@@ -111,6 +122,7 @@ export function buildTacticalBattleRecord(
     id: `tactical_${prepared.interventionId}_${prepared.targetNodeId}_t${prepared.targetTurn}`,
     label: `Intervention: ${prepared.targetNodeName} (Turn ${prepared.targetTurn}, Tier ${prepared.defenderTier})`,
     seed: prepared.seed,
+    defenderTeam: 'enemy',
     mapWidth: INTERVENTION_BATTLE_WIDTH,
     mapHeight: INTERVENTION_BATTLE_HEIGHT,
     originalDeployment: {
@@ -118,6 +130,173 @@ export function buildTacticalBattleRecord(
       enemy: enemyDeployment,
     },
     injectedUnits,
+  };
+}
+
+function buildFleetSpecs(
+  units: readonly UnitInstance[],
+  baseX: number,
+  colStepX: number,
+  facing: number,
+  minY: number,
+  maxY: number,
+): DeployedUnitSpec[] {
+  return units.map((unit, index) => {
+    const col = Math.floor(index / 6);
+    const row = index % 6;
+    const rowsInCol = Math.min(6, units.length - col * 6);
+    return {
+      id: unit.id,
+      archetype: mapStrategicToTacticalArchetype(unit.archetype),
+      x: baseX + col * colStepX + (row % 2 === 0 ? 0 : colStepX >= 0 ? 14 : -14),
+      y: distributeY(row, rowsInCol, minY, maxY),
+      facing,
+      unmoored: Boolean(unit.unmoored),
+    };
+  });
+}
+
+function buildStaticTurretSpecs(
+  nodeId: string,
+  tier: number,
+  baseX: number,
+  arcDir: 1 | -1,
+  facing: number,
+): DeployedUnitSpec[] {
+  const specs: DeployedUnitSpec[] = [];
+  for (let i = 0; i < tier; i += 1) {
+    const y = distributeY(i, tier, 125, 415);
+    const arcOffset = tier > 1 && (i === 0 || i === tier - 1) ? -25 * arcDir : 10 * arcDir;
+    specs.push({
+      id: `static_turret_${nodeId}_${i + 1}`,
+      archetype: 'defense_turret',
+      x: baseX + arcOffset,
+      y,
+      facing,
+    });
+  }
+  return specs;
+}
+
+/**
+ * Translates a Present-day PendingTurnBattle (player attacking OR defending)
+ * into a deterministic TacticalBattleRecord.
+ */
+export function buildPresentTacticalBattleRecord(
+  battle: PendingTurnBattle,
+): TacticalBattleRecord {
+  const playerIsAttacker = battle.attackerOwner === 'player';
+
+  if (playerIsAttacker) {
+    const playerDeployment = buildFleetSpecs(
+      battle.attackerUnits,
+      185,
+      36,
+      0,
+      130,
+      410,
+    );
+    const enemyTurrets = buildStaticTurretSpecs(
+      battle.nodeId,
+      battle.defenderTier,
+      755,
+      1,
+      Math.PI,
+    );
+    const enemyFleet = buildFleetSpecs(
+      battle.defenderUnits,
+      665,
+      -34,
+      Math.PI,
+      145,
+      395,
+    );
+    const injectedUnits: InjectedUnitSpec[] = battle.injectedUnits.map(
+      (unit, index) => ({
+        id: unit.id,
+        archetype: mapStrategicToTacticalArchetype(unit.archetype),
+        entryEdge: 'left',
+        y: distributeY(index, battle.injectedUnits.length, 140, 400),
+        unmoored: Boolean(unit.unmoored),
+      }),
+    );
+
+    return {
+      id: `present_${battle.id}_${battle.nodeId}_t${battle.turn}`,
+      label: `Turn ${battle.turn} Assault: ${battle.nodeName} (Tier ${battle.defenderTier})`,
+      seed: battle.seed,
+      defenderTeam: 'enemy',
+      mapWidth: INTERVENTION_BATTLE_WIDTH,
+      mapHeight: INTERVENTION_BATTLE_HEIGHT,
+      originalDeployment: {
+        player: playerDeployment,
+        enemy: [...enemyTurrets, ...enemyFleet],
+      },
+      injectedUnits,
+    };
+  }
+
+  // Player is defending against a Rival attack.
+  const playerTurrets = buildStaticTurretSpecs(
+    battle.nodeId,
+    battle.defenderTier,
+    205,
+    -1,
+    0,
+  );
+  const playerFleet = buildFleetSpecs(
+    battle.defenderUnits,
+    295,
+    34,
+    0,
+    145,
+    395,
+  );
+  const enemyAttackers = buildFleetSpecs(
+    [...battle.attackerUnits, ...battle.injectedUnits],
+    775,
+    -36,
+    Math.PI,
+    130,
+    410,
+  );
+
+  return {
+    id: `present_${battle.id}_${battle.nodeId}_t${battle.turn}`,
+    label: `Turn ${battle.turn} Defense: ${battle.nodeName} (Tier ${battle.defenderTier})`,
+    seed: battle.seed,
+    defenderTeam: 'player',
+    mapWidth: INTERVENTION_BATTLE_WIDTH,
+    mapHeight: INTERVENTION_BATTLE_HEIGHT,
+    originalDeployment: {
+      player: [...playerTurrets, ...playerFleet],
+      enemy: enemyAttackers,
+    },
+    injectedUnits: [],
+  };
+}
+
+/**
+ * Packages a finished tactical BattleOutcome from a Present-day battle into a
+ * TacticalOutcomeOverride with roster guards.
+ */
+export function buildPresentTacticalOutcomeOverride(
+  battle: PendingTurnBattle,
+  outcome: BattleOutcome,
+): TacticalOutcomeOverride {
+  const expectedAttackerIds = [
+    ...battle.attackerUnits.map((u) => u.id),
+    ...battle.injectedUnits.map((u) => u.id),
+  ].sort();
+  const expectedDefenderIds = battle.defenderUnits.map((u) => u.id).sort();
+
+  return {
+    winner: outcome.winner,
+    survivingPlayerUnitIds: [...outcome.survivingPlayerUnitIds],
+    survivingEnemyUnitIds: [...outcome.survivingEnemyUnitIds],
+    expectedAttackerIds,
+    expectedDefenderIds,
+    expectedDefenderTier: battle.defenderTier,
   };
 }
 

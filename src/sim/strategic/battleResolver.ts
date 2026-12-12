@@ -144,17 +144,36 @@ export function resolveBattleWithTacticalOutcome(
   const defenderTotalPower = defenderFleetPower + defenderStaticPower;
 
   const playerWon = override.winner === 'player';
-  const winner = playerWon ? input.attackerOwner : input.defenderOwner;
+  const playerIsAttacker = input.attackerOwner === 'player';
 
   const survivingPlayerSet = new Set(override.survivingPlayerUnitIds);
   const survivingEnemySet = new Set(override.survivingEnemyUnitIds);
 
-  const survivingAttackers = playerWon
-    ? cloneUnits(combinedAttackers.filter((u) => survivingPlayerSet.has(u.id)))
-    : [];
-  const survivingDefenders = playerWon
-    ? []
-    : cloneUnits(defenderUnits.filter((u) => survivingEnemySet.has(u.id)));
+  let winner: BattleRecord['winner'];
+  let survivingAttackers: UnitInstance[];
+  let survivingDefenders: UnitInstance[];
+  let ownershipFlipped: boolean;
+
+  if (playerIsAttacker) {
+    winner = playerWon ? input.attackerOwner : input.defenderOwner;
+    survivingAttackers = playerWon
+      ? cloneUnits(combinedAttackers.filter((u) => survivingPlayerSet.has(u.id)))
+      : [];
+    survivingDefenders = playerWon
+      ? []
+      : cloneUnits(defenderUnits.filter((u) => survivingEnemySet.has(u.id)));
+    ownershipFlipped = playerWon && input.attackerOwner !== input.defenderOwner;
+  } else {
+    // Player is the defender (e.g., Rival attacking a Player-owned node).
+    winner = playerWon ? input.defenderOwner : input.attackerOwner;
+    survivingDefenders = playerWon
+      ? cloneUnits(defenderUnits.filter((u) => survivingPlayerSet.has(u.id)))
+      : [];
+    survivingAttackers = playerWon
+      ? []
+      : cloneUnits(combinedAttackers.filter((u) => survivingEnemySet.has(u.id)));
+    ownershipFlipped = !playerWon && input.attackerOwner !== input.defenderOwner;
+  }
 
   return {
     turn: input.turn,
@@ -172,6 +191,6 @@ export function resolveBattleWithTacticalOutcome(
     winner,
     survivingAttackers,
     survivingDefenders,
-    ownershipFlipped: playerWon && input.attackerOwner !== input.defenderOwner,
+    ownershipFlipped,
   };
 }
