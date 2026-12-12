@@ -221,6 +221,17 @@ export function cloneBattleRecord(battle: BattleRecord): BattleRecord {
   return {
     turn: battle.turn,
     nodeId: battle.nodeId,
+    ...(battle.isIntercept !== undefined
+      ? { isIntercept: battle.isIntercept }
+      : {}),
+    ...(battle.interceptEdge !== undefined
+      ? {
+          interceptEdge: [
+            battle.interceptEdge[0],
+            battle.interceptEdge[1],
+          ] as [string, string],
+        }
+      : {}),
     attackerOwner: battle.attackerOwner,
     defenderOwner: battle.defenderOwner,
     defenderTierBefore: battle.defenderTierBefore,
@@ -244,6 +255,17 @@ export function cloneBattleOverrideRecord(
   return {
     nodeId: entry.nodeId,
     attackerOwner: entry.attackerOwner,
+    ...(entry.isIntercept !== undefined
+      ? { isIntercept: entry.isIntercept }
+      : {}),
+    ...(entry.interceptEdge !== undefined
+      ? {
+          interceptEdge: [
+            entry.interceptEdge[0],
+            entry.interceptEdge[1],
+          ] as [string, string],
+        }
+      : {}),
     tacticalOutcome: cloneTacticalOutcomeOverride(entry.tacticalOutcome),
   };
 }
@@ -270,6 +292,17 @@ export function clonePendingTurnBattle(
     turn: battle.turn,
     nodeId: battle.nodeId,
     nodeName: battle.nodeName,
+    ...(battle.isIntercept !== undefined
+      ? { isIntercept: battle.isIntercept }
+      : {}),
+    ...(battle.interceptEdge !== undefined
+      ? {
+          interceptEdge: [
+            battle.interceptEdge[0],
+            battle.interceptEdge[1],
+          ] as [string, string],
+        }
+      : {}),
     attackerOwner: battle.attackerOwner,
     defenderOwner: battle.defenderOwner,
     defenderTier: battle.defenderTier,

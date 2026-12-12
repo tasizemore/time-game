@@ -66,6 +66,98 @@ export function resolveBattleStub(input: BattleInput): BattleRecord {
   const combinedAttackers = [...attackerUnits, ...injectedUnits];
   const attackerPower = sumFleetPower(combinedAttackers);
   const defenderFleetPower = sumFleetPower(defenderUnits);
+  const isIntercept = Boolean(input.isIntercept);
+  const interceptMeta = isIntercept
+    ? {
+        isIntercept: true,
+        ...(input.interceptEdge
+          ? {
+              interceptEdge: [
+                input.interceptEdge[0],
+                input.interceptEdge[1],
+              ] as [string, string],
+            }
+          : {}),
+      }
+    : {};
+
+  if (isIntercept) {
+    // Open-space head-on fleet intercept: zero static turrets, no ownership flip.
+    if (attackerPower === defenderFleetPower) {
+      return {
+        turn: input.turn,
+        nodeId: input.nodeId,
+        ...interceptMeta,
+        attackerOwner: input.attackerOwner,
+        defenderOwner: input.defenderOwner,
+        defenderTierBefore: input.defenderTier,
+        attackerUnits,
+        injectedUnits,
+        defenderUnits,
+        attackerPower,
+        defenderFleetPower,
+        defenderStaticPower: 0,
+        defenderTotalPower: defenderFleetPower,
+        winner: input.defenderOwner,
+        survivingAttackers: [],
+        survivingDefenders: [],
+        ownershipFlipped: false,
+      };
+    }
+
+    if (attackerPower > defenderFleetPower) {
+      const incomingDamage = Math.floor(defenderFleetPower * 0.5);
+      const survivingAttackers = applyWeakestFirstDamage(
+        combinedAttackers,
+        incomingDamage,
+      );
+      return {
+        turn: input.turn,
+        nodeId: input.nodeId,
+        ...interceptMeta,
+        attackerOwner: input.attackerOwner,
+        defenderOwner: input.defenderOwner,
+        defenderTierBefore: input.defenderTier,
+        attackerUnits,
+        injectedUnits,
+        defenderUnits,
+        attackerPower,
+        defenderFleetPower,
+        defenderStaticPower: 0,
+        defenderTotalPower: defenderFleetPower,
+        winner: input.attackerOwner,
+        survivingAttackers,
+        survivingDefenders: [],
+        ownershipFlipped: false,
+      };
+    }
+
+    const incomingDamage = Math.floor(attackerPower * 0.5);
+    const survivingDefenders = applyWeakestFirstDamage(
+      defenderUnits,
+      incomingDamage,
+    );
+    return {
+      turn: input.turn,
+      nodeId: input.nodeId,
+      ...interceptMeta,
+      attackerOwner: input.attackerOwner,
+      defenderOwner: input.defenderOwner,
+      defenderTierBefore: input.defenderTier,
+      attackerUnits,
+      injectedUnits,
+      defenderUnits,
+      attackerPower,
+      defenderFleetPower,
+      defenderStaticPower: 0,
+      defenderTotalPower: defenderFleetPower,
+      winner: input.defenderOwner,
+      survivingAttackers: [],
+      survivingDefenders,
+      ownershipFlipped: false,
+    };
+  }
+
   const defenderStaticPower = input.defenderStaticPower;
   const defenderTotalPower = defenderFleetPower + defenderStaticPower;
 
@@ -140,7 +232,8 @@ export function resolveBattleWithTacticalOutcome(
   const combinedAttackers = [...attackerUnits, ...injectedUnits];
   const attackerPower = sumFleetPower(combinedAttackers);
   const defenderFleetPower = sumFleetPower(defenderUnits);
-  const defenderStaticPower = input.defenderStaticPower;
+  const isIntercept = Boolean(input.isIntercept);
+  const defenderStaticPower = isIntercept ? 0 : input.defenderStaticPower;
   const defenderTotalPower = defenderFleetPower + defenderStaticPower;
 
   const playerWon = override.winner === 'player';
@@ -162,7 +255,8 @@ export function resolveBattleWithTacticalOutcome(
     survivingDefenders = playerWon
       ? []
       : cloneUnits(defenderUnits.filter((u) => survivingEnemySet.has(u.id)));
-    ownershipFlipped = playerWon && input.attackerOwner !== input.defenderOwner;
+    ownershipFlipped =
+      !isIntercept && playerWon && input.attackerOwner !== input.defenderOwner;
   } else {
     // Player is the defender (e.g., Rival attacking a Player-owned node).
     winner = playerWon ? input.defenderOwner : input.attackerOwner;
@@ -172,12 +266,26 @@ export function resolveBattleWithTacticalOutcome(
     survivingAttackers = playerWon
       ? []
       : cloneUnits(combinedAttackers.filter((u) => survivingEnemySet.has(u.id)));
-    ownershipFlipped = !playerWon && input.attackerOwner !== input.defenderOwner;
+    ownershipFlipped =
+      !isIntercept && !playerWon && input.attackerOwner !== input.defenderOwner;
   }
 
   return {
     turn: input.turn,
     nodeId: input.nodeId,
+    ...(isIntercept
+      ? {
+          isIntercept: true,
+          ...(input.interceptEdge
+            ? {
+                interceptEdge: [
+                  input.interceptEdge[0],
+                  input.interceptEdge[1],
+                ] as [string, string],
+              }
+            : {}),
+        }
+      : {}),
     attackerOwner: input.attackerOwner,
     defenderOwner: input.defenderOwner,
     defenderTierBefore: input.defenderTier,

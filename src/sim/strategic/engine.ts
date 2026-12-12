@@ -74,12 +74,28 @@ interface AttackerGroup {
   injectedUnits: UnitInstance[];
 }
 
+interface PendingInterceptSpec {
+  interceptId: string;
+  edgeLabel: string;
+  edge: [string, string];
+  attackerOwner: FactionId;
+  attackerFromNodeId: string;
+  attackerTargetNodeId: string;
+  attackerUnits: UnitInstance[];
+  defenderOwner: FactionId;
+  defenderFromNodeId: string;
+  defenderTargetNodeId: string;
+  defenderUnits: UnitInstance[];
+}
+
 interface ActiveTurnResolution {
   completedTurn: number;
   simState: StrategicState;
   interventionsForTurn: readonly TemporalInterventionRecord[];
   battleOverridesForTurn: readonly BattleOverrideRecord[];
   newBattleOverrides: BattleOverrideRecord[];
+  pendingIntercepts: PendingInterceptSpec[];
+  activeInterceptSpec: PendingInterceptSpec | null;
   nodeIndex: number;
   nodeGroupsPrepared: boolean;
   remainingGroups: AttackerGroup[];
@@ -1317,6 +1333,132 @@ function isDownstreamPlayerBattleUnchanged(
   return sameSortedIds(oldDefenders, newDefenders);
 }
 
+function isDownstreamInterceptUnchanged(
+  oldBattle: BattleRecord | undefined,
+  spec: PendingInterceptSpec,
+): boolean {
+  if (!oldBattle || !oldBattle.isIntercept) return false;
+  const oldAttackers = [...oldBattle.attackerUnits, ...oldBattle.injectedUnits]
+    .map((u) => `${u.id}:${u.power}`)
+    .sort();
+  const newAttackers = spec.attackerUnits.map((u) => `${u.id}:${u.power}`).sort();
+  if (!sameSortedIds(oldAttackers, newAttackers)) return false;
+
+  const oldDefenders = oldBattle.defenderUnits
+    .map((u) => `${u.id}:${u.power}`)
+    .sort();
+  const newDefenders = spec.defenderUnits.map((u) => `${u.id}:${u.power}`).sort();
+  return sameSortedIds(oldDefenders, newDefenders);
+}
+
+function extractHeadOnIntercepts(state: StrategicState): PendingInterceptSpec[] {
+  const intercepts: PendingInterceptSpec[] = [];
+  const consumedAttackIds = new Set<string>();
+
+  for (let i = 0; i < state.nodeOrder.length; i += 1) {
+    const u = state.nodeOrder[i]!;
+    for (let j = i + 1; j < state.nodeOrder.length; j += 1) {
+      const v = state.nodeOrder[j]!;
+      const uToV = state.pendingAttacks.filter(
+        (a) =>
+          !consumedAttackIds.has(a.id) &&
+          a.fromNodeId === u &&
+          a.targetNodeId === v,
+      );
+      const vToU = state.pendingAttacks.filter(
+        (a) =>
+          !consumedAttackIds.has(a.id) &&
+          a.fromNodeId === v &&
+          a.targetNodeId === u,
+      );
+      if (uToV.length === 0 || vToU.length === 0) {
+        continue;
+      }
+
+      const ownerU = uToV[0]!.attackerOwner;
+      const ownerV = vToU[0]!.attackerOwner;
+      if (ownerU === ownerV) {
+        continue;
+      }
+
+      for (const atk of uToV) consumedAttackIds.add(atk.id);
+      for (const atk of vToU) consumedAttackIds.add(atk.id);
+
+      const uUnits = uToV.flatMap((a) => cloneUnits(a.units));
+      const vUnits = vToU.flatMap((a) => cloneUnits(a.units));
+
+      const uIsAttacker = ownerU === 'player' || ownerV !== 'player';
+      const attackerOwner = uIsAttacker ? ownerU : ownerV;
+      const defenderOwner = uIsAttacker ? ownerV : ownerU;
+      const attackerFromNodeId = uIsAttacker ? u : v;
+      const attackerTargetNodeId = uIsAttacker ? v : u;
+      const defenderFromNodeId = uIsAttacker ? v : u;
+      const defenderTargetNodeId = uIsAttacker ? u : v;
+      const attackerUnits = uIsAttacker ? uUnits : vUnits;
+      const defenderUnits = uIsAttacker ? vUnits : uUnits;
+
+      const fromName =
+        state.nodes[attackerFromNodeId]?.name ?? attackerFromNodeId;
+      const toName =
+        state.nodes[attackerTargetNodeId]?.name ?? attackerTargetNodeId;
+
+      intercepts.push({
+        interceptId: `intercept:${u}|${v}`,
+        edgeLabel: `${fromName} ↔ ${toName}`,
+        edge: [attackerFromNodeId, attackerTargetNodeId],
+        attackerOwner,
+        attackerFromNodeId,
+        attackerTargetNodeId,
+        attackerUnits,
+        defenderOwner,
+        defenderFromNodeId,
+        defenderTargetNodeId,
+        defenderUnits,
+      });
+    }
+  }
+
+  if (consumedAttackIds.size > 0) {
+    state.pendingAttacks = state.pendingAttacks.filter(
+      (a) => !consumedAttackIds.has(a.id),
+    );
+  }
+
+  return intercepts;
+}
+
+function applyInterceptOutcomeToState(
+  state: StrategicState,
+  spec: PendingInterceptSpec,
+  battleRecord: BattleRecord,
+): void {
+  if (
+    battleRecord.winner === spec.attackerOwner &&
+    battleRecord.survivingAttackers.length > 0
+  ) {
+    state.pendingAttacks.push({
+      id: `order_${state.nextOrderSeq}`,
+      fromNodeId: spec.attackerFromNodeId,
+      targetNodeId: spec.attackerTargetNodeId,
+      attackerOwner: spec.attackerOwner,
+      units: cloneUnits(battleRecord.survivingAttackers),
+    });
+    state.nextOrderSeq += 1;
+  } else if (
+    battleRecord.winner === spec.defenderOwner &&
+    battleRecord.survivingDefenders.length > 0
+  ) {
+    state.pendingAttacks.push({
+      id: `order_${state.nextOrderSeq}`,
+      fromNodeId: spec.defenderFromNodeId,
+      targetNodeId: spec.defenderTargetNodeId,
+      attackerOwner: spec.defenderOwner,
+      units: cloneUnits(battleRecord.survivingDefenders),
+    });
+    state.nextOrderSeq += 1;
+  }
+}
+
 function stepTurnResolution(
   resolution: ActiveTurnResolution,
   config: StrategicConfig,
@@ -1328,6 +1470,115 @@ function stepTurnResolution(
 ): PendingTurnBattle | null {
   const state = resolution.simState;
 
+  // Phase 1A: Head-on hyperlane edge interceptions (deep space, zero static turrets).
+  while (resolution.pendingIntercepts.length > 0) {
+    const spec = resolution.pendingIntercepts.shift()!;
+    const battleInput: BattleInput = {
+      turn: resolution.completedTurn,
+      nodeId: spec.interceptId,
+      isIntercept: true,
+      interceptEdge: spec.edge,
+      attackerOwner: spec.attackerOwner,
+      attackerUnits: spec.attackerUnits,
+      injectedUnits: [],
+      defenderOwner: spec.defenderOwner,
+      defenderTier: 1,
+      defenderStaticPower: 0,
+      defenderUnits: spec.defenderUnits,
+    };
+
+    const tacticalOverride = findCompatibleTacticalOverride(
+      resolution.interventionsForTurn,
+      resolution.battleOverridesForTurn,
+      spec.interceptId,
+      spec.attackerOwner,
+      spec.attackerUnits,
+      [],
+      spec.defenderUnits,
+      1,
+    );
+
+    const isPlayerInvolved =
+      spec.attackerOwner === 'player' || spec.defenderOwner === 'player';
+
+    if (options.interactive && isPlayerInvolved && !tacticalOverride) {
+      const prevBattles = options.previousBattlesForTurn;
+      if (prevBattles) {
+        const oldBattle = prevBattles.find(
+          (b) =>
+            b.isIntercept === true &&
+            b.nodeId === spec.interceptId &&
+            b.attackerOwner === spec.attackerOwner &&
+            b.defenderOwner === spec.defenderOwner,
+        );
+        if (!isDownstreamInterceptUnchanged(oldBattle, spec)) {
+          const autoResolvePreview = resolveBattleStub(battleInput);
+          const cascadePending: PendingCascadeBattle = {
+            id: `cascade_intercept_t${resolution.completedTurn}_${spec.interceptId}`,
+            turn: resolution.completedTurn,
+            nodeId: spec.interceptId,
+            nodeName: spec.edgeLabel,
+            isIntercept: true,
+            interceptEdge: [spec.edge[0], spec.edge[1]],
+            attackerOwner: spec.attackerOwner,
+            defenderOwner: spec.defenderOwner,
+            defenderTier: 1,
+            defenderStaticPower: 0,
+            attackerUnits: cloneUnits(spec.attackerUnits),
+            injectedUnits: [],
+            defenderUnits: cloneUnits(spec.defenderUnits),
+            seed: deriveDeterministicBattleSeed(
+              state.rngState,
+              resolution.completedTurn,
+              spec.interceptId,
+            ),
+            autoResolvePreview,
+            reason: oldBattle ? 'altered_forces' : 'new_battle',
+            ...(oldBattle ? { previousWinner: oldBattle.winner } : {}),
+          };
+          resolution.activeInterceptSpec = spec;
+          resolution.currentPendingBattle = cascadePending;
+          options.onPauseCascadeBattle?.(cascadePending);
+          return cascadePending;
+        }
+      } else {
+        const autoResolvePreview = resolveBattleStub(battleInput);
+        const pending: PendingTurnBattle = {
+          id: `intercept_t${resolution.completedTurn}_${spec.interceptId}`,
+          turn: resolution.completedTurn,
+          nodeId: spec.interceptId,
+          nodeName: spec.edgeLabel,
+          isIntercept: true,
+          interceptEdge: [spec.edge[0], spec.edge[1]],
+          attackerOwner: spec.attackerOwner,
+          defenderOwner: spec.defenderOwner,
+          defenderTier: 1,
+          defenderStaticPower: 0,
+          attackerUnits: cloneUnits(spec.attackerUnits),
+          injectedUnits: [],
+          defenderUnits: cloneUnits(spec.defenderUnits),
+          seed: deriveDeterministicBattleSeed(
+            state.rngState,
+            resolution.completedTurn,
+            spec.interceptId,
+          ),
+          autoResolvePreview,
+        };
+        resolution.activeInterceptSpec = spec;
+        resolution.currentPendingBattle = pending;
+        return pending;
+      }
+    }
+
+    const battleRecord = tacticalOverride
+      ? resolveBattleWithTacticalOutcome(battleInput, tacticalOverride)
+      : resolveBattleStub(battleInput);
+
+    resolution.battles.push(battleRecord);
+    applyInterceptOutcomeToState(state, spec, battleRecord);
+  }
+
+  // Phase 1B: Planetary battles at destination nodes.
   while (resolution.nodeIndex < state.nodeOrder.length) {
     const nodeId = state.nodeOrder[resolution.nodeIndex]!;
     const node = state.nodes[nodeId];
@@ -1539,6 +1790,17 @@ function computePassiveIncomeSum(
   return { alloy, chrono };
 }
 
+function formatBattleLocationName(
+  state: StrategicState,
+  battle: BattleRecord,
+): string {
+  if (battle.isIntercept && battle.interceptEdge) {
+    const [a, b] = battle.interceptEdge;
+    return `${state.nodes[a]?.name ?? a} ↔ ${state.nodes[b]?.name ?? b}`;
+  }
+  return state.nodes[battle.nodeId]?.name ?? battle.nodeId;
+}
+
 function buildDetailedRippleSummary(
   cascade: ActiveCascadeResolution,
   afterPresent: StrategicState,
@@ -1577,8 +1839,7 @@ function buildDetailedRippleSummary(
 
     for (const [key, afterB] of afterByKey.entries()) {
       const beforeB = beforeByKey.get(key);
-      const nodeName =
-        afterPresent.nodes[afterB.nodeId]?.name ?? afterB.nodeId;
+      const nodeName = formatBattleLocationName(afterPresent, afterB);
       const foughtTactically = cascade.foughtTacticallyKeys.has(
         `${t}|${afterB.nodeId}|${afterB.attackerOwner}`,
       );
@@ -1631,8 +1892,7 @@ function buildDetailedRippleSummary(
 
     for (const [key, beforeB] of beforeByKey.entries()) {
       if (!afterByKey.has(key)) {
-        const nodeName =
-          afterPresent.nodes[beforeB.nodeId]?.name ?? beforeB.nodeId;
+        const nodeName = formatBattleLocationName(afterPresent, beforeB);
         battleChanges.push({
           turn: t,
           nodeId: beforeB.nodeId,
@@ -2129,6 +2389,7 @@ export class StrategicTimelineEngine {
 
       const simState = cloneState(this.presentState);
       planRivalTurn(simState, this.config);
+      const pendingIntercepts = extractHeadOnIntercepts(simState);
 
       this.activeTurnResolution = {
         completedTurn,
@@ -2136,6 +2397,8 @@ export class StrategicTimelineEngine {
         interventionsForTurn: completedRecord.interventions,
         battleOverridesForTurn: completedRecord.battleOverrides ?? [],
         newBattleOverrides: [],
+        pendingIntercepts,
+        activeInterceptSpec: null,
         nodeIndex: 0,
         nodeGroupsPrepared: false,
         remainingGroups: [],
@@ -2177,14 +2440,28 @@ export class StrategicTimelineEngine {
     }
 
     const pending = resolution.currentPendingBattle;
-    const node = resolution.simState.nodes[pending.nodeId];
-    if (!node) {
+    const activeIntercept = resolution.activeInterceptSpec;
+    const node = activeIntercept
+      ? undefined
+      : resolution.simState.nodes[pending.nodeId];
+    if (!activeIntercept && !node) {
       throw new Error(`Missing node "${pending.nodeId}" during battle resolution.`);
     }
 
     const battleInput: BattleInput = {
       turn: pending.turn,
       nodeId: pending.nodeId,
+      ...(pending.isIntercept !== undefined
+        ? { isIntercept: pending.isIntercept }
+        : {}),
+      ...(pending.interceptEdge !== undefined
+        ? {
+            interceptEdge: [
+              pending.interceptEdge[0],
+              pending.interceptEdge[1],
+            ] as [string, string],
+          }
+        : {}),
       attackerOwner: pending.attackerOwner,
       attackerUnits: pending.attackerUnits,
       injectedUnits: pending.injectedUnits,
@@ -2198,6 +2475,17 @@ export class StrategicTimelineEngine {
       resolution.newBattleOverrides.push({
         nodeId: pending.nodeId,
         attackerOwner: pending.attackerOwner,
+        ...(pending.isIntercept !== undefined
+          ? { isIntercept: pending.isIntercept }
+          : {}),
+        ...(pending.interceptEdge !== undefined
+          ? {
+              interceptEdge: [
+                pending.interceptEdge[0],
+                pending.interceptEdge[1],
+              ] as [string, string],
+            }
+          : {}),
         tacticalOutcome: cloneTacticalOutcomeOverride(tacticalOutcome),
       });
     }
@@ -2207,7 +2495,16 @@ export class StrategicTimelineEngine {
       : resolveBattleStub(battleInput);
 
     resolution.battles.push(battleRecord);
-    applyBattleRecordToNode(node, battleRecord);
+    if (activeIntercept) {
+      applyInterceptOutcomeToState(
+        resolution.simState,
+        activeIntercept,
+        battleRecord,
+      );
+      resolution.activeInterceptSpec = null;
+    } else if (node) {
+      applyBattleRecordToNode(node, battleRecord);
+    }
     resolution.currentPendingBattle = null;
 
     const nextPending = stepTurnResolution(resolution, this.config, {
@@ -2710,6 +3007,7 @@ export class StrategicTimelineEngine {
         }
 
         planRivalTurn(cascade.simState, this.config);
+        const pendingIntercepts = extractHeadOnIntercepts(cascade.simState);
 
         cascade.turnResolution = {
           completedTurn: t,
@@ -2717,6 +3015,8 @@ export class StrategicTimelineEngine {
           interventionsForTurn: rec.interventions,
           battleOverridesForTurn: rec.battleOverrides ?? [],
           newBattleOverrides: [],
+          pendingIntercepts,
+          activeInterceptSpec: null,
           nodeIndex: 0,
           nodeGroupsPrepared: false,
           remainingGroups: [],
@@ -2944,14 +3244,28 @@ export class StrategicTimelineEngine {
 
     const pending = cascade.pendingCascadeBattle;
     const resolution = cascade.turnResolution;
-    const node = resolution.simState.nodes[pending.nodeId];
-    if (!node) {
+    const activeIntercept = resolution.activeInterceptSpec;
+    const node = activeIntercept
+      ? undefined
+      : resolution.simState.nodes[pending.nodeId];
+    if (!activeIntercept && !node) {
       throw new Error(`Missing node "${pending.nodeId}" during cascade battle.`);
     }
 
     const battleInput: BattleInput = {
       turn: pending.turn,
       nodeId: pending.nodeId,
+      ...(pending.isIntercept !== undefined
+        ? { isIntercept: pending.isIntercept }
+        : {}),
+      ...(pending.interceptEdge !== undefined
+        ? {
+            interceptEdge: [
+              pending.interceptEdge[0],
+              pending.interceptEdge[1],
+            ] as [string, string],
+          }
+        : {}),
       attackerOwner: pending.attackerOwner,
       attackerUnits: pending.attackerUnits,
       injectedUnits: pending.injectedUnits,
@@ -2968,6 +3282,17 @@ export class StrategicTimelineEngine {
       resolution.newBattleOverrides.push({
         nodeId: pending.nodeId,
         attackerOwner: pending.attackerOwner,
+        ...(pending.isIntercept !== undefined
+          ? { isIntercept: pending.isIntercept }
+          : {}),
+        ...(pending.interceptEdge !== undefined
+          ? {
+              interceptEdge: [
+                pending.interceptEdge[0],
+                pending.interceptEdge[1],
+              ] as [string, string],
+            }
+          : {}),
         tacticalOutcome: cloneTacticalOutcomeOverride(tacticalOutcome),
       });
     }
@@ -2977,7 +3302,16 @@ export class StrategicTimelineEngine {
       : resolveBattleStub(battleInput);
 
     resolution.battles.push(battleRecord);
-    applyBattleRecordToNode(node, battleRecord);
+    if (activeIntercept) {
+      applyInterceptOutcomeToState(
+        resolution.simState,
+        activeIntercept,
+        battleRecord,
+      );
+      resolution.activeInterceptSpec = null;
+    } else if (node) {
+      applyBattleRecordToNode(node, battleRecord);
+    }
     resolution.currentPendingBattle = null;
     cascade.pendingCascadeBattle = null;
 

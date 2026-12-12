@@ -1,6 +1,7 @@
 import { SeededRng } from '../rng';
 import { sumFleetPower } from './battleResolver';
 import type {
+  FactionId,
   ProductionJob,
   StrategicConfig,
   StrategicNodeState,
@@ -8,6 +9,20 @@ import type {
   UnitArchetypeId,
   UnitInstance,
 } from './types';
+
+function sumDepartingOwnerPower(
+  state: StrategicState,
+  nodeId: string,
+  owner: FactionId,
+): number {
+  let total = 0;
+  for (const atk of state.pendingAttacks) {
+    if (atk.fromNodeId === nodeId && atk.attackerOwner === owner) {
+      total += sumFleetPower(atk.units);
+    }
+  }
+  return total;
+}
 
 function isFrontlineRivalNode(
   node: StrategicNodeState,
@@ -190,7 +205,9 @@ export function planRivalTurn(
     if (!hasAdjacentRival) continue;
 
     const defensePower =
-      config.defenseTierPower[target.defenseTier] + sumFleetPower(target.fleet);
+      config.defenseTierPower[target.defenseTier] +
+      sumFleetPower(target.fleet) +
+      sumDepartingOwnerPower(state, target.id, target.owner);
 
     let priority = 30;
     if (target.owner === 'player' && target.isHomeworld) {
@@ -230,7 +247,9 @@ export function planRivalTurn(
 
   for (const { target } of targetCandidates) {
     const defensePower =
-      config.defenseTierPower[target.defenseTier] + sumFleetPower(target.fleet);
+      config.defenseTierPower[target.defenseTier] +
+      sumFleetPower(target.fleet) +
+      sumDepartingOwnerPower(state, target.id, target.owner);
     const requiredPower = Math.max(
       defensePower + 4,
       Math.ceil(defensePower * 1.15),

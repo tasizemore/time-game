@@ -563,36 +563,46 @@ export function mountGameApp(seed?: number): {
     if (pendingCascadeBattle) {
       pendingBattlePanel.hidden = false;
       pendingBattlePanel.dataset.cascade = 'true';
-      const role =
-        pendingCascadeBattle.attackerOwner === 'player'
-          ? 'Player Assault'
-          : 'Player Defense';
-      const prevTxt = pendingCascadeBattle.previousWinner
-        ? `Previous: ${formatOwner(pendingCascadeBattle.previousWinner, pf)}`
-        : 'New Engagement';
+      const atkCount =
+        pendingCascadeBattle.attackerUnits.length +
+        pendingCascadeBattle.injectedUnits.length;
       const forecast = formatOwner(
         pendingCascadeBattle.autoResolvePreview.winner,
         pf,
       );
-      const atkCount =
-        pendingCascadeBattle.attackerUnits.length +
-        pendingCascadeBattle.injectedUnits.length;
-      pendingBattleTitle.textContent = `RIPPLE CONFLICT — Turn ${pendingCascadeBattle.turn} Battle at ${pendingCascadeBattle.nodeName} (${role})`;
-      pendingBattleDetail.textContent = `${prevTxt} | Attackers: ${atkCount} ship(s) vs. Tier ${pendingCascadeBattle.defenderTier} Turrets + ${pendingCascadeBattle.defenderUnits.length} garrison | New Forecast: ${forecast}`;
+      if (pendingCascadeBattle.isIntercept) {
+        pendingBattleTitle.textContent = `RIPPLE CONFLICT — Turn ${pendingCascadeBattle.turn} Deep Space Intercept: ${pendingCascadeBattle.nodeName}`;
+        pendingBattleDetail.textContent = `Head-on Fleet Clash (No Turrets): ${atkCount} ${formatOwner(pendingCascadeBattle.attackerOwner, pf)} ship(s) vs. ${pendingCascadeBattle.defenderUnits.length} ${formatOwner(pendingCascadeBattle.defenderOwner, pf)} ship(s) | Auto-Resolve Forecast: ${forecast}`;
+      } else {
+        const role =
+          pendingCascadeBattle.attackerOwner === 'player'
+            ? 'Player Assault'
+            : 'Player Defense';
+        const prevTxt = pendingCascadeBattle.previousWinner
+          ? `Previous: ${formatOwner(pendingCascadeBattle.previousWinner, pf)}`
+          : 'New Engagement';
+        pendingBattleTitle.textContent = `RIPPLE CONFLICT — Turn ${pendingCascadeBattle.turn} Battle at ${pendingCascadeBattle.nodeName} (${role})`;
+        pendingBattleDetail.textContent = `${prevTxt} | Attackers: ${atkCount} ship(s) vs. Tier ${pendingCascadeBattle.defenderTier} Turrets + ${pendingCascadeBattle.defenderUnits.length} garrison | New Forecast: ${forecast}`;
+      }
       btnBattleAutoresolve.textContent = 'Accept Auto-Resolve';
     } else if (pendingTurnBattle && viewMode === 'present') {
       pendingBattlePanel.hidden = false;
       pendingBattlePanel.dataset.cascade = 'false';
-      const role =
-        pendingTurnBattle.attackerOwner === 'player'
-          ? 'Player Assault'
-          : 'Player Defense';
       const atkCount =
         pendingTurnBattle.attackerUnits.length +
         pendingTurnBattle.injectedUnits.length;
       const forecast = formatOwner(pendingTurnBattle.autoResolvePreview.winner, pf);
-      pendingBattleTitle.textContent = `Turn ${pendingTurnBattle.turn} Battle at ${pendingTurnBattle.nodeName} (${role})`;
-      pendingBattleDetail.textContent = `Attackers: ${atkCount} ship(s) vs. Tier ${pendingTurnBattle.defenderTier} Turrets + ${pendingTurnBattle.defenderUnits.length} garrison ship(s) | Auto-Resolve Forecast: ${forecast}`;
+      if (pendingTurnBattle.isIntercept) {
+        pendingBattleTitle.textContent = `Turn ${pendingTurnBattle.turn} Deep Space Intercept: ${pendingTurnBattle.nodeName}`;
+        pendingBattleDetail.textContent = `Head-on Fleet Clash (No Turrets): ${atkCount} ${formatOwner(pendingTurnBattle.attackerOwner, pf)} ship(s) vs. ${pendingTurnBattle.defenderUnits.length} ${formatOwner(pendingTurnBattle.defenderOwner, pf)} ship(s) | Auto-Resolve Forecast: ${forecast}`;
+      } else {
+        const role =
+          pendingTurnBattle.attackerOwner === 'player'
+            ? 'Player Assault'
+            : 'Player Defense';
+        pendingBattleTitle.textContent = `Turn ${pendingTurnBattle.turn} Battle at ${pendingTurnBattle.nodeName} (${role})`;
+        pendingBattleDetail.textContent = `Attackers: ${atkCount} ship(s) vs. Tier ${pendingTurnBattle.defenderTier} Turrets + ${pendingTurnBattle.defenderUnits.length} garrison ship(s) | Auto-Resolve Forecast: ${forecast}`;
+      }
       btnBattleAutoresolve.textContent = 'Auto-Resolve';
     } else {
       pendingBattlePanel.hidden = true;
@@ -1720,6 +1730,12 @@ export function mountGameApp(seed?: number): {
     }
   }
 
+  function getBattleFocusNodeId(battle: PendingTurnBattle): string {
+    return battle.isIntercept && battle.interceptEdge
+      ? battle.interceptEdge[0]
+      : battle.nodeId;
+  }
+
   function exitTacticalToPresent(focusNodeId?: string): void {
     stopTacticalLoop();
     activeBattle = null;
@@ -1729,10 +1745,13 @@ export function mountGameApp(seed?: number): {
     viewedTurn = engine.getCurrentTurn();
     const pendingCascade = engine.getPendingCascadeBattle();
     if (pendingCascade) {
-      selectedNodeId = pendingCascade.nodeId;
+      selectedNodeId = getBattleFocusNodeId(pendingCascade);
       lastActionFeedback = `Downstream conflict at Turn ${pendingCascade.turn} (${pendingCascade.nodeName}) awaits your decision.`;
     } else {
-      if (focusNodeId) {
+      const pendingTurn = engine.getPendingTurnBattle();
+      if (pendingTurn) {
+        selectedNodeId = getBattleFocusNodeId(pendingTurn);
+      } else if (focusNodeId) {
         selectedNodeId = focusNodeId;
       }
       lastActionFeedback = null;
@@ -1800,7 +1819,7 @@ export function mountGameApp(seed?: number): {
       return;
     }
     if (res.status === 'awaiting_battle') {
-      selectedNodeId = res.battle.nodeId;
+      selectedNodeId = getBattleFocusNodeId(res.battle);
       lastActionFeedback = `Turn ${res.battle.turn} battle awaiting decision at ${res.battle.nodeName}.`;
       renderStrategicUi();
       return;
@@ -1818,7 +1837,7 @@ export function mountGameApp(seed?: number): {
         return;
       }
       if (res.status === 'awaiting_cascade_battle') {
-        selectedNodeId = res.battle.nodeId;
+        selectedNodeId = getBattleFocusNodeId(res.battle);
         lastActionFeedback = `Next ripple conflict at Turn ${res.battle.turn} (${res.battle.nodeName}).`;
         renderStrategicUi();
         return;
@@ -1838,7 +1857,7 @@ export function mountGameApp(seed?: number): {
       return;
     }
     if (res.status === 'awaiting_battle') {
-      selectedNodeId = res.battle.nodeId;
+      selectedNodeId = getBattleFocusNodeId(res.battle);
       lastActionFeedback = `Next battle awaiting decision at ${res.battle.nodeName}.`;
       renderStrategicUi();
       return;
@@ -1902,7 +1921,9 @@ export function mountGameApp(seed?: number): {
     const focusId =
       activeBattle?.kind === 'intervention'
         ? activeBattle.prepared.targetNodeId
-        : activeBattle?.pendingBattle.nodeId;
+        : activeBattle
+          ? getBattleFocusNodeId(activeBattle.pendingBattle)
+          : undefined;
     exitTacticalToPresent(focusId);
   });
 
@@ -1910,7 +1931,9 @@ export function mountGameApp(seed?: number): {
     const focusId =
       activeBattle?.kind === 'intervention'
         ? activeBattle.prepared.targetNodeId
-        : activeBattle?.pendingBattle.nodeId;
+        : activeBattle
+          ? getBattleFocusNodeId(activeBattle.pendingBattle)
+          : undefined;
     exitTacticalToPresent(focusId);
   });
 

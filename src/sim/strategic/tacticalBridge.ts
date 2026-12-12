@@ -187,6 +187,29 @@ export function buildPresentTacticalBattleRecord(
 ): TacticalBattleRecord {
   const playerIsAttacker = battle.attackerOwner === 'player';
 
+  if (battle.isIntercept) {
+    const playerUnits = playerIsAttacker
+      ? [...battle.attackerUnits, ...battle.injectedUnits]
+      : battle.defenderUnits;
+    const enemyUnits = playerIsAttacker
+      ? battle.defenderUnits
+      : [...battle.attackerUnits, ...battle.injectedUnits];
+
+    return {
+      id: `intercept_${battle.id}_${battle.nodeId}_t${battle.turn}`,
+      label: `Turn ${battle.turn} Deep Space Intercept: ${battle.nodeName}`,
+      seed: battle.seed,
+      defenderTeam: 'enemy',
+      mapWidth: INTERVENTION_BATTLE_WIDTH,
+      mapHeight: INTERVENTION_BATTLE_HEIGHT,
+      originalDeployment: {
+        player: buildFleetSpecs(playerUnits, 185, 36, 0, 130, 410),
+        enemy: buildFleetSpecs(enemyUnits, 775, -36, Math.PI, 130, 410),
+      },
+      injectedUnits: [],
+    };
+  }
+
   if (playerIsAttacker) {
     const playerDeployment = buildFleetSpecs(
       battle.attackerUnits,

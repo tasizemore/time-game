@@ -153,6 +153,8 @@ export interface StrategicState {
 export interface BattleInput {
   turn: number;
   nodeId: string;
+  isIntercept?: boolean;
+  interceptEdge?: [string, string];
   attackerOwner: FactionId;
   attackerUnits: UnitInstance[];
   injectedUnits: UnitInstance[];
@@ -165,6 +167,8 @@ export interface BattleInput {
 export interface BattleRecord {
   turn: number;
   nodeId: string;
+  isIntercept?: boolean;
+  interceptEdge?: [string, string];
   attackerOwner: FactionId;
   defenderOwner: FactionId;
   defenderTierBefore: DefenseTier;
@@ -236,6 +240,8 @@ export interface TacticalOutcomeOverride {
 export interface BattleOverrideRecord {
   nodeId: string;
   attackerOwner: FactionId;
+  isIntercept?: boolean;
+  interceptEdge?: [string, string];
   tacticalOutcome: TacticalOutcomeOverride;
 }
 
@@ -295,6 +301,8 @@ export interface PendingTurnBattle {
   turn: number;
   nodeId: string;
   nodeName: string;
+  isIntercept?: boolean;
+  interceptEdge?: [string, string];
   attackerOwner: FactionId;
   defenderOwner: FactionId;
   defenderTier: DefenseTier;
