@@ -4,6 +4,8 @@ export type MajorFactionId = 'hegemony' | 'vanguard';
 
 export type MatchStatus = 'ongoing' | 'player_victory' | 'player_defeat';
 
+export type HomeworldDefeatMode = 'immediate' | 'wave_grace';
+
 export type DefenseTier = 1 | 2 | 3 | 4;
 
 export type UnitArchetypeId =
@@ -36,6 +38,7 @@ export interface FactionProfileConfig {
   canBorrowFromFuture: boolean;
   shallowHorizonTurns: number;
   deepJumpPenaltyPerTurn: number;
+  startingTemporalReach?: number;
 }
 
 export interface TemporalDebtEntry {
@@ -68,6 +71,18 @@ export interface StrategicConfig {
   startingChronoCharge: number;
   chronoCostPerMassPerTurn: number;
   eventHorizonTurns: number;
+  maxCrystallizationHorizon?: number;
+  waveSpeedTurnsPerRound?: number;
+  homeworldDefeatMode?: HomeworldDefeatMode;
+  chronalDriftPenaltyPerTurn?: number;
+  maxChronalDriftStacks?: number;
+  historicalProduceChronoPerMass?: number;
+  historicalDispatchChronoPerMass?: number;
+  historicalCancelBaseChrono?: number;
+  recallChronoPerMassPerTurn?: number;
+  chronoscopeAlloyCost?: number;
+  chronoscopeChronoCost?: number;
+  chronoscopeReachBonus?: number;
   minorUpgradeIntervalTurns: number;
   maxDefenseTier: DefenseTier;
   maxProductionQueuePerNode: number;
@@ -93,6 +108,7 @@ export interface UnitInstance {
   createdTurn: number;
   movedThisTurn: boolean;
   unmoored?: boolean;
+  chronalDriftTurns?: number;
   isBorrowed?: boolean;
   borrowedDebtId?: string;
   projectedFromTurn?: number;
@@ -105,6 +121,7 @@ export interface ProductionJob {
   turnsRemaining: number;
   totalTurns: number;
   costPaid: number;
+  resultUnitId?: string;
 }
 
 export interface StrategicNodeState {
@@ -115,6 +132,7 @@ export interface StrategicNodeState {
   isHomeworld: boolean;
   isChronoRelay: boolean;
   isAnchored: boolean;
+  hasChronoscope?: boolean;
   paradoxStunTurns: number;
   defenseTier: DefenseTier;
   alloyIncome: number;
@@ -142,6 +160,8 @@ export interface StrategicState {
   chronoIncomePenaltyTurns: number;
   temporalDebts: TemporalDebtEntry[];
   matchStatus: MatchStatus;
+  contestedCollapse?: boolean;
+  temporalReachBonus?: number;
   nodes: Record<string, StrategicNodeState>;
   nodeOrder: string[];
   pendingAttacks: PendingAttack[];
@@ -190,6 +210,7 @@ export type TurnCommand =
       type: 'produce_unit';
       nodeId: string;
       archetype: UnitArchetypeId;
+      historicalCommandId?: string;
     }
   | {
       type: 'cancel_production';
@@ -209,6 +230,13 @@ export type TurnCommand =
       chronoCost: number;
     }
   | {
+      type: 'upgrade_chronoscope';
+      nodeId: string;
+      alloyCost: number;
+      chronoCost: number;
+      reachBonus: number;
+    }
+  | {
       type: 'borrow_from_future';
       nodeId: string;
       archetype: UnitArchetypeId;
@@ -225,6 +253,27 @@ export type TurnCommand =
       targetNodeId: string;
       chronoCost: number;
       consumedUnitIds: string[];
+    }
+  | {
+      type: 'temporal_edit_cost';
+      editId: string;
+      targetTurn: number;
+      chronoCost: number;
+      description: string;
+    }
+  | {
+      type: 'temporal_recall_departure';
+      recallId: string;
+      nodeId: string;
+      unitIds: string[];
+    }
+  | {
+      type: 'temporal_recall_arrival';
+      recallId: string;
+      sourceTurn: number;
+      fallbackNodeId: string;
+      chronoCost: number;
+      recalledUnits: UnitInstance[];
     };
 
 export interface TacticalOutcomeOverride {
@@ -247,6 +296,7 @@ export interface BattleOverrideRecord {
 
 export interface TemporalInterventionRecord {
   id: string;
+  kind?: 'strike' | 'reinforce';
   executedAtTurn: number;
   targetTurn: number;
   targetNodeId: string;
@@ -267,6 +317,77 @@ export interface TurnRecord {
   battleOverrides?: BattleOverrideRecord[];
   battles: BattleRecord[];
   crystallized: boolean;
+}
+
+export interface TimeWaveRecord {
+  id: string;
+  sourceTurn: number;
+  createdAtPresentTurn: number;
+  currentCrestTurn: number;
+  speedTurnsPerRound: number;
+  etaTurns: number;
+  summary: string;
+}
+
+export type HistoricalActionSpec =
+  | {
+      type: 'produce_unit';
+      nodeId: string;
+      archetype: UnitArchetypeId;
+    }
+  | {
+      type: 'cancel_production';
+      nodeId: string;
+      jobId: string;
+    }
+  | {
+      type: 'dispatch_fleet';
+      fromNodeId: string;
+      toNodeId: string;
+      unitIds: string[];
+    }
+  | {
+      type: 'cancel_dispatch';
+      fromNodeId: string;
+      toNodeId?: string;
+      commandIndex?: number;
+    }
+  | {
+      type: 'deploy_anchor';
+      nodeId: string;
+    };
+
+export interface HistoricalCommandCostBreakdown {
+  targetTurn: number;
+  turnsBack: number;
+  actionType: HistoricalActionSpec['type'];
+  actionMass: number;
+  historicalAlloyCost: number;
+  historicalAlloyRefund: number;
+  baseChronoCost: number;
+  depthMultiplier: number;
+  scarCount: number;
+  scarMultiplier: number;
+  anchorDiscountApplied: boolean;
+  chronoCost: number;
+}
+
+export interface TemporalJumpRequest {
+  targetTurn: number;
+  targetNodeId: string;
+  unitIds: string[];
+  tacticalOutcome?: TacticalOutcomeOverride;
+}
+
+export interface WaveNodeImpactPreview {
+  nodeId: string;
+  nodeName: string;
+  ownerNow: FactionId;
+  projectedOwner: FactionId;
+  ownershipWillFlip: boolean;
+  fleetCountNow: number;
+  projectedFleetCount: number;
+  earliestEtaTurns: number;
 }
 
 export type ActionErrorCode =
@@ -294,7 +415,14 @@ export type ActionErrorCode =
   | 'INVALID_ARCHETYPE_FOR_FACTION'
   | 'MAX_TEMPORAL_DEBTS_REACHED'
   | 'DEBT_NOT_FOUND'
-  | 'CANNOT_REPAY_WITH_BORROWED_UNIT';
+  | 'CANNOT_REPAY_WITH_BORROWED_UNIT'
+  | 'TEMPORAL_CORE_OFFLINE'
+  | 'NOT_CHRONO_RELAY'
+  | 'CHRONOSCOPE_ALREADY_BUILT'
+  | 'MAX_HORIZON_REACHED'
+  | 'NOT_ANACHRONISTIC_UNIT'
+  | 'ORDER_NOT_FOUND'
+  | 'NOT_SAME_NODE_CHRONOPORT';
 
 export interface PendingTurnBattle {
   id: string;
@@ -303,6 +431,10 @@ export interface PendingTurnBattle {
   nodeName: string;
   isIntercept?: boolean;
   interceptEdge?: [string, string];
+  isWaveBattle?: boolean;
+  waveId?: string;
+  waveReason?: 'new_battle' | 'altered_forces';
+  previousWinner?: FactionId;
   attackerOwner: FactionId;
   defenderOwner: FactionId;
   defenderTier: DefenseTier;
@@ -443,11 +575,14 @@ export interface EligibleInterventionTarget {
   owner: FactionId;
   defenseTier: DefenseTier;
   hasHistoricalBattle: boolean;
+  isFriendlyReinforce?: boolean;
+  hasSameNodePresentUnits?: boolean;
   scarCount?: number;
 }
 
 export interface PreparedIntervention {
   interventionId: string;
+  kind?: 'strike' | 'reinforce';
   executedAtTurn: number;
   targetTurn: number;
   targetNodeId: string;

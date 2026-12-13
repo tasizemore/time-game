@@ -20,6 +20,26 @@ export function stepRng(state: number): { value: number; nextState: number } {
   return { value, nextState };
 }
 
+/**
+ * Spatial-temporal deterministic seed hash `(baseSeed, turn, scopeKey)` so
+ * timeline edits in one theater never shift RNG rolls on unrelated nodes/turns.
+ */
+export function hashSpatialTemporalSeed(
+  baseSeed: number,
+  turn: number,
+  scopeKey: string,
+): number {
+  let h = (normalizeSeed(baseSeed) ^ Math.imul(turn, 0x9e3779b1)) >>> 0;
+  for (let i = 0; i < scopeKey.length; i += 1) {
+    h ^= scopeKey.charCodeAt(i);
+    h = Math.imul(h, 0x85ebca6b) >>> 0;
+    h ^= h >>> 13;
+  }
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return normalizeSeed(h);
+}
+
 export class SeededRng {
   private state: number;
 

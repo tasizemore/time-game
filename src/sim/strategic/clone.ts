@@ -10,6 +10,7 @@ import type {
   TacticalOutcomeOverride,
   TemporalDebtEntry,
   TemporalInterventionRecord,
+  TimeWaveRecord,
   TurnCommand,
   TurnRecord,
   UnitInstance,
@@ -27,6 +28,9 @@ export function cloneUnit(unit: UnitInstance): UnitInstance {
   };
   if (unit.unmoored !== undefined) {
     cloned.unmoored = unit.unmoored;
+  }
+  if (unit.chronalDriftTurns !== undefined) {
+    cloned.chronalDriftTurns = unit.chronalDriftTurns;
   }
   if (unit.isBorrowed !== undefined) {
     cloned.isBorrowed = unit.isBorrowed;
@@ -58,7 +62,7 @@ export function cloneUnits(units: readonly UnitInstance[]): UnitInstance[] {
 }
 
 export function cloneProductionJob(job: ProductionJob): ProductionJob {
-  return {
+  const cloned: ProductionJob = {
     id: job.id,
     archetype: job.archetype,
     owner: job.owner,
@@ -66,10 +70,14 @@ export function cloneProductionJob(job: ProductionJob): ProductionJob {
     totalTurns: job.totalTurns,
     costPaid: job.costPaid,
   };
+  if (job.resultUnitId !== undefined) {
+    cloned.resultUnitId = job.resultUnitId;
+  }
+  return cloned;
 }
 
 export function cloneNodeState(node: StrategicNodeState): StrategicNodeState {
-  return {
+  const cloned: StrategicNodeState = {
     id: node.id,
     name: node.name,
     neighbors: [...node.neighbors],
@@ -85,6 +93,10 @@ export function cloneNodeState(node: StrategicNodeState): StrategicNodeState {
     productionQueue: node.productionQueue.map(cloneProductionJob),
     minorTurnsHeld: node.minorTurnsHeld,
   };
+  if (node.hasChronoscope !== undefined) {
+    cloned.hasChronoscope = node.hasChronoscope;
+  }
+  return cloned;
 }
 
 export function clonePendingAttack(attack: PendingAttack): PendingAttack {
@@ -105,7 +117,7 @@ export function cloneState(state: StrategicState): StrategicState {
       nodes[nodeId] = cloneNodeState(node);
     }
   }
-  return {
+  const cloned: StrategicState = {
     turn: state.turn,
     playerFaction: state.playerFaction,
     alloy: state.alloy,
@@ -121,6 +133,13 @@ export function cloneState(state: StrategicState): StrategicState {
     nextUnitSeq: state.nextUnitSeq,
     nextOrderSeq: state.nextOrderSeq,
   };
+  if (state.contestedCollapse !== undefined) {
+    cloned.contestedCollapse = state.contestedCollapse;
+  }
+  if (state.temporalReachBonus !== undefined) {
+    cloned.temporalReachBonus = state.temporalReachBonus;
+  }
+  return cloned;
 }
 
 export function cloneCommand(command: TurnCommand): TurnCommand {
@@ -130,6 +149,9 @@ export function cloneCommand(command: TurnCommand): TurnCommand {
         type: 'produce_unit',
         nodeId: command.nodeId,
         archetype: command.archetype,
+        ...(command.historicalCommandId !== undefined
+          ? { historicalCommandId: command.historicalCommandId }
+          : {}),
       };
     case 'cancel_production':
       return {
@@ -151,6 +173,14 @@ export function cloneCommand(command: TurnCommand): TurnCommand {
         alloyCost: command.alloyCost,
         chronoCost: command.chronoCost,
       };
+    case 'upgrade_chronoscope':
+      return {
+        type: 'upgrade_chronoscope',
+        nodeId: command.nodeId,
+        alloyCost: command.alloyCost,
+        chronoCost: command.chronoCost,
+        reachBonus: command.reachBonus,
+      };
     case 'borrow_from_future':
       return {
         type: 'borrow_from_future',
@@ -171,6 +201,30 @@ export function cloneCommand(command: TurnCommand): TurnCommand {
         targetNodeId: command.targetNodeId,
         chronoCost: command.chronoCost,
         consumedUnitIds: [...command.consumedUnitIds],
+      };
+    case 'temporal_edit_cost':
+      return {
+        type: 'temporal_edit_cost',
+        editId: command.editId,
+        targetTurn: command.targetTurn,
+        chronoCost: command.chronoCost,
+        description: command.description,
+      };
+    case 'temporal_recall_departure':
+      return {
+        type: 'temporal_recall_departure',
+        recallId: command.recallId,
+        nodeId: command.nodeId,
+        unitIds: [...command.unitIds],
+      };
+    case 'temporal_recall_arrival':
+      return {
+        type: 'temporal_recall_arrival',
+        recallId: command.recallId,
+        sourceTurn: command.sourceTurn,
+        fallbackNodeId: command.fallbackNodeId,
+        chronoCost: command.chronoCost,
+        recalledUnits: cloneUnits(command.recalledUnits),
       };
   }
 }
@@ -200,6 +254,7 @@ export function cloneIntervention(
 ): TemporalInterventionRecord {
   const cloned: TemporalInterventionRecord = {
     id: intervention.id,
+    ...(intervention.kind !== undefined ? { kind: intervention.kind } : {}),
     executedAtTurn: intervention.executedAtTurn,
     targetTurn: intervention.targetTurn,
     targetNodeId: intervention.targetNodeId,
@@ -215,6 +270,18 @@ export function cloneIntervention(
     );
   }
   return cloned;
+}
+
+export function cloneTimeWaveRecord(wave: TimeWaveRecord): TimeWaveRecord {
+  return {
+    id: wave.id,
+    sourceTurn: wave.sourceTurn,
+    createdAtPresentTurn: wave.createdAtPresentTurn,
+    currentCrestTurn: wave.currentCrestTurn,
+    speedTurnsPerRound: wave.speedTurnsPerRound,
+    etaTurns: wave.etaTurns,
+    summary: wave.summary,
+  };
 }
 
 export function cloneBattleRecord(battle: BattleRecord): BattleRecord {
@@ -302,6 +369,16 @@ export function clonePendingTurnBattle(
             battle.interceptEdge[1],
           ] as [string, string],
         }
+      : {}),
+    ...(battle.isWaveBattle !== undefined
+      ? { isWaveBattle: battle.isWaveBattle }
+      : {}),
+    ...(battle.waveId !== undefined ? { waveId: battle.waveId } : {}),
+    ...(battle.waveReason !== undefined
+      ? { waveReason: battle.waveReason }
+      : {}),
+    ...(battle.previousWinner !== undefined
+      ? { previousWinner: battle.previousWinner }
       : {}),
     attackerOwner: battle.attackerOwner,
     defenderOwner: battle.defenderOwner,

@@ -9,6 +9,7 @@ import type {
   FactionId,
   StrategicNodeState,
   StrategicState,
+  WaveNodeImpactPreview,
 } from '../sim/strategic/types';
 
 export type StrategicViewMode = 'present' | 'past_mutable' | 'past_crystallized';
@@ -21,6 +22,9 @@ export interface StrategicRenderOverlay {
   eligibleTargets: readonly EligibleInterventionTarget[];
   flippedNodeIds: ReadonlySet<string>;
   scarCountsByNode?: ReadonlyMap<string, number>;
+  isWaveProjection?: boolean;
+  contestedCollapse?: boolean;
+  waveImpactsByNode?: ReadonlyMap<string, WaveNodeImpactPreview>;
 }
 
 const COLORS = {
@@ -295,18 +299,36 @@ function drawNode(
   const isHovered = overlay.hoveredNodeId === node.id;
   const isFlipped =
     overlay.viewMode === 'present' && overlay.flippedNodeIds.has(node.id);
+  const waveImpact =
+    overlay.viewMode === 'present'
+      ? overlay.waveImpactsByNode?.get(node.id)
+      : undefined;
 
   // Outer eligibility highlight in mutable past view.
   if (overlay.viewMode === 'past_mutable' && eligibleInfo) {
-    const ringColor = eligibleInfo.hasHistoricalBattle
-      ? COLORS.battleSiteRing
-      : COLORS.eligibleRing;
+    const ringColor = eligibleInfo.hasSameNodePresentUnits
+      ? eligibleInfo.hasHistoricalBattle
+        ? COLORS.battleSiteRing
+        : COLORS.eligibleRing
+      : '#38bdf8';
     ctx.save();
     ctx.strokeStyle = ringColor;
     ctx.lineWidth = 2.5;
     ctx.setLineDash([6, 4]);
     ctx.beginPath();
     ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 10, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Incoming Time Wave impact ring in Present view.
+  if (waveImpact && waveImpact.ownershipWillFlip) {
+    ctx.save();
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.arc(x, y, STRATEGIC_NODE_RADIUS + 11, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
   }
@@ -395,8 +417,20 @@ function drawNode(
   }
   ctx.restore();
 
-  // Top status badge (FLIPPED / BATTLE SITE / INTERVENE + Chronal Scar).
-  if (isFlipped) {
+  // Top status badge (WAVE IMPACT / FLIPPED / BATTLE SITE / INTERVENE + Chronal Scar).
+  if (waveImpact) {
+    const label = waveImpact.ownershipWillFlip
+      ? `WAVE ${waveImpact.earliestEtaTurns}T → ${waveImpact.projectedOwner === 'player' ? 'PLAYER' : waveImpact.projectedOwner.toUpperCase()}`
+      : `WAVE ${waveImpact.earliestEtaTurns}T (${waveImpact.projectedFleetCount > waveImpact.fleetCountNow ? '+' : ''}${waveImpact.projectedFleetCount - waveImpact.fleetCountNow}u)`;
+    drawPillBadge(
+      ctx,
+      x,
+      y - STRATEGIC_NODE_RADIUS - 20,
+      label,
+      '#38bdf8',
+      '#7dd3fc',
+    );
+  } else if (isFlipped) {
     drawPillBadge(
       ctx,
       x,
@@ -408,10 +442,19 @@ function drawNode(
   } else if (overlay.viewMode === 'past_mutable' && eligibleInfo) {
     const scarCount = overlay.scarCountsByNode?.get(node.id) ?? eligibleInfo.scarCount ?? 0;
     const scarSuffix = scarCount > 0 ? ` · ${scarCount + 1}x` : '';
-    const label = `${eligibleInfo.hasHistoricalBattle ? 'BATTLE SITE' : 'INTERVENE'}${scarSuffix}`;
-    const color = eligibleInfo.hasHistoricalBattle
-      ? COLORS.battleSiteRing
-      : COLORS.eligibleRing;
+    const baseTag = eligibleInfo.hasSameNodePresentUnits
+      ? eligibleInfo.isFriendlyReinforce
+        ? 'CHRONOPORT / EDIT'
+        : '0-HOP STRIKE'
+      : eligibleInfo.hasHistoricalBattle
+        ? 'DEFENSE LOG / EDIT'
+        : 'EDIT ORDERS';
+    const label = `${baseTag}${scarSuffix}`;
+    const color = eligibleInfo.hasSameNodePresentUnits
+      ? eligibleInfo.hasHistoricalBattle
+        ? COLORS.battleSiteRing
+        : COLORS.eligibleRing
+      : '#93c5fd';
     drawPillBadge(ctx, x, y - STRATEGIC_NODE_RADIUS - 20, label, color, color);
   }
 
@@ -424,8 +467,9 @@ function drawNode(
   const hqSuffix = node.isHomeworld ? ' [HQ]' : '';
   const relaySuffix = node.isChronoRelay ? ' [R]' : '';
   const anchorSuffix = node.isAnchored ? ' [A]' : '';
+  const scopeSuffix = node.hasChronoscope ? ' [S]' : '';
   ctx.fillText(
-    `${node.name}${hqSuffix}${relaySuffix}${anchorSuffix}`,
+    `${node.name}${hqSuffix}${relaySuffix}${anchorSuffix}${scopeSuffix}`,
     x,
     y + STRATEGIC_NODE_RADIUS + 9,
   );
@@ -443,8 +487,11 @@ function drawNode(
   const queueTag =
     node.productionQueue.length > 0 ? ` | Q:${node.productionQueue.length}` : '';
   const unmooredTag = node.fleet.some((u) => u.unmoored) ? ' | !UNMOORED' : '';
+  const driftTag = node.fleet.some((u) => (u.chronalDriftTurns ?? 0) > 0)
+    ? ' | !DRIFT'
+    : '';
   const stunTag = node.paradoxStunTurns > 0 ? ' | !STUN' : '';
-  const fleetLabel = `${ownerTag} | Fleet: ${node.fleet.length}${queueTag}${unmooredTag}${stunTag}`;
+  const fleetLabel = `${ownerTag} | Fleet: ${node.fleet.length}${queueTag}${unmooredTag}${driftTag}${stunTag}`;
   ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   ctx.fillStyle = COLORS.textSecondary;
   ctx.fillText(fleetLabel, x, y + STRATEGIC_NODE_RADIUS + 25);
@@ -461,12 +508,19 @@ function drawViewModeWatermark(
   let textColor: string;
 
   if (overlay.viewMode === 'present') {
-    text = `PRESENT — TURN ${state.turn}`;
-    borderColor = '#3b82f6';
-    textColor = '#93c5fd';
+    if (overlay.contestedCollapse) {
+      text = `PRESENT — TURN ${state.turn} [CONTESTED COLLAPSE — HOLD FOR TIME WAVE!]`;
+      borderColor = '#ef4444';
+      textColor = '#fca5a5';
+    } else {
+      text = `PRESENT — TURN ${state.turn}`;
+      borderColor = '#3b82f6';
+      textColor = '#93c5fd';
+    }
   } else if (overlay.viewMode === 'past_mutable') {
     const turnsBack = overlay.presentTurn - state.turn;
-    text = `HISTORICAL SNAPSHOT: TURN ${state.turn} (-${turnsBack}T) — READ-ONLY`;
+    const waveTag = overlay.isWaveProjection ? ' · WAVE PROJECTION' : '';
+    text = `EDITABLE TIMELINE: TURN ${state.turn} (-${turnsBack}T${waveTag})`;
     borderColor = COLORS.eligibleRing;
     textColor = COLORS.eligibleRing;
   } else {
@@ -503,7 +557,7 @@ export function renderStrategicCanvas(
   drawBackground(ctx, overlay.viewMode);
   drawEdges(ctx, state, overlay.selectedNodeId);
 
-  if (overlay.viewMode === 'present') {
+  if (overlay.viewMode === 'present' || overlay.viewMode === 'past_mutable') {
     drawPendingAttacks(ctx, state);
   }
 

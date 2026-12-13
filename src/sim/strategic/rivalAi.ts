@@ -1,4 +1,4 @@
-import { SeededRng } from '../rng';
+import { SeededRng, hashSpatialTemporalSeed } from '../rng';
 import { sumFleetPower } from './battleResolver';
 import type {
   FactionId,
@@ -119,8 +119,6 @@ export function planRivalTurn(
     return;
   }
 
-  const rng = new SeededRng(state.rngState);
-
   let totalRivalUnits = 0;
   for (const node of rivalNodes) {
     totalRivalUnits += node.fleet.length + node.productionQueue.length;
@@ -220,7 +218,14 @@ export function planRivalTurn(
       priority = target.defenseTier <= 2 ? 46 : 24;
     }
 
-    const jitter = rng.nextFloat() * 2;
+    const localRng = new SeededRng(
+      hashSpatialTemporalSeed(
+        state.rngState,
+        state.turn,
+        `rival_target:${target.id}`,
+      ),
+    );
+    const jitter = localRng.nextFloat() * 2;
     const score = priority + target.alloyIncome - defensePower * 0.4 + jitter;
     targetCandidates.push({ target, score });
   }
@@ -356,6 +361,4 @@ export function planRivalTurn(
       bestNeighbor.fleet.push(unit);
     }
   }
-
-  state.rngState = rng.getState();
 }

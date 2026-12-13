@@ -129,6 +129,45 @@
         font-weight: 700;
       }
 
+      .time-waves-panel {
+        background: #082032;
+        border: 1px solid #06b6d4;
+        padding: 8px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 12px;
+      }
+
+      .time-waves-panel[data-collapse='true'] {
+        background: #3b0a18;
+        border: 2px solid #f43f5e;
+      }
+
+      .wave-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .collapse-alert {
+        color: #fda4af;
+        font-weight: 700;
+      }
+
+      .turn-pill[data-wave-crest='true'] {
+        border-color: #38bdf8;
+        background: #0c4a6e;
+        color: #ffffff;
+        font-weight: 700;
+      }
+
+      .turn-pill[data-post-wave='true'] {
+        box-shadow: inset 0 -2px 0 #38bdf8;
+      }
+
       button:hover:not(:disabled) {
         background: #334155;
       }
@@ -566,6 +605,16 @@
         </section>
 
         <section
+          id="time-waves-panel"
+          class="time-waves-panel"
+          hidden
+          aria-live="polite"
+        >
+          <strong id="time-waves-title">Active Time Waves</strong>
+          <div id="time-waves-list"></div>
+        </section>
+
+        <section
           id="match-banner"
           class="match-banner"
           hidden
@@ -663,7 +712,7 @@
                   class="legend-swatch"
                   style="background: #06b6d4"
                 ></span>
-                Mutable 8-Turn Window
+                Editable Past Window (&gt;&gt; = Time Wave Crest)
               </span>
               <span>
                 <span

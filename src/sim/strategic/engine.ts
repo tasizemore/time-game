@@ -1,5 +1,9 @@
 import { DEFAULT_STRATEGIC_CONFIG } from '../../../data/strategicConfig';
-import { DEFAULT_RNG_SEED, normalizeSeed } from '../rng';
+import {
+  DEFAULT_RNG_SEED,
+  hashSpatialTemporalSeed,
+  normalizeSeed,
+} from '../rng';
 import {
   resolveBattleStub,
   resolveBattleWithTacticalOutcome,
@@ -16,6 +20,7 @@ import {
   cloneState,
   cloneTacticalOutcomeOverride,
   cloneTemporalDebt,
+  cloneTimeWaveRecord,
   cloneTurnRecord,
   cloneUnit,
   cloneUnits,
@@ -34,6 +39,8 @@ import type {
   FactionId,
   FactionProfileConfig,
   GrandfatherParadoxEvent,
+  HistoricalActionSpec,
+  HistoricalCommandCostBreakdown,
   InterventionCostBreakdown,
   InterventionRipplePreview,
   MajorFactionId,
@@ -53,6 +60,8 @@ import type {
   TemporalInterventionRecord,
   TemporalInterventionRequest,
   TemporalInterventionSuccess,
+  TemporalJumpRequest,
+  TimeWaveRecord,
   TimelineRippleSummary,
   TurnCommand,
   TurnRecord,
@@ -60,6 +69,7 @@ import type {
   TurnRippleTrace,
   UnitArchetypeId,
   UnitInstance,
+  WaveNodeImpactPreview,
 } from './types';
 
 export interface StrategicEngineOptions {
@@ -121,7 +131,39 @@ interface ActiveCascadeResolution {
   pendingCascadeBattle: PendingCascadeBattle | null;
   disruptionsByTurn: Map<number, CausalDisruption[]>;
   paradoxOrphans: ParadoxOrphanRef[];
+  missingRecallUnitKeys: Set<string>;
   foughtTacticallyKeys: Set<string>;
+}
+
+interface InternalTimeWave {
+  id: string;
+  sourceTurn: number;
+  createdAtPresentTurn: number;
+  currentCrestTurn: number;
+  speedTurnsPerRound: number;
+  summaries: string[];
+}
+
+interface WaveRoundTask {
+  wave: InternalTimeWave;
+  startTurn: number;
+  targetCrestTurn: number;
+  simTurn: number;
+  simState: StrategicState;
+  beforeRecords: Map<number, TurnRecord>;
+  candidateRecords: Map<number, TurnRecord>;
+  turnResolution: ActiveTurnResolution | null;
+  pendingWaveBattle: PendingTurnBattle | null;
+  disruptionsByTurn: Map<number, CausalDisruption[]>;
+  paradoxOrphans: ParadoxOrphanRef[];
+  missingRecallUnitKeys: Set<string>;
+  foughtTacticallyKeys: Set<string>;
+}
+
+interface ActiveWaveStepSession {
+  presentTurnBattles: BattleRecord[];
+  pendingWaves: InternalTimeWave[];
+  activeTask: WaveRoundTask | null;
 }
 
 export function validateStrategicConfig(config: StrategicConfig): void {
@@ -326,9 +368,16 @@ function applyCommandToState(
       }
 
       state.alloy -= arch.alloyCost;
+      const histId = command.historicalCommandId;
       if (arch.buildTurns <= 0) {
+        const spawnedId = histId
+          ? `unit_${histId}`
+          : `unit_${state.nextUnitSeq}`;
+        if (!histId) {
+          state.nextUnitSeq += 1;
+        }
         const unit: UnitInstance = {
-          id: `unit_${state.nextUnitSeq}`,
+          id: spawnedId,
           archetype: arch.id,
           owner: 'player',
           power: arch.power,
@@ -337,20 +386,23 @@ function applyCommandToState(
           movedThisTurn: false,
           unmoored: false,
         };
-        state.nextUnitSeq += 1;
         node.fleet.push(unit);
         return { ok: true, spawnedUnit: cloneUnit(unit) };
       }
 
+      const jobId = histId ? `job_${histId}` : `job_${state.nextOrderSeq}`;
+      if (!histId) {
+        state.nextOrderSeq += 1;
+      }
       const job: ProductionJob = {
-        id: `job_${state.nextOrderSeq}`,
+        id: jobId,
         archetype: arch.id,
         owner: 'player',
         turnsRemaining: arch.buildTurns,
         totalTurns: arch.buildTurns,
         costPaid: arch.alloyCost,
+        ...(histId ? { resultUnitId: `unit_${histId}` } : {}),
       };
-      state.nextOrderSeq += 1;
       node.productionQueue.push(job);
       return { ok: true, queuedJob: cloneProductionJob(job) };
     }
@@ -742,6 +794,222 @@ function applyCommandToState(
 
       return { ok: true };
     }
+
+    case 'upgrade_chronoscope': {
+      const node = state.nodes[command.nodeId];
+      if (!node) {
+        return {
+          ok: false,
+          error: 'NODE_NOT_FOUND',
+          message: `Node "${command.nodeId}" does not exist.`,
+        };
+      }
+      if (node.owner !== 'player') {
+        return {
+          ok: false,
+          error: 'NOT_PLAYER_NODE',
+          message: `Node "${node.name}" is not owned by the player.`,
+        };
+      }
+      if (!node.isChronoRelay) {
+        return {
+          ok: false,
+          error: 'NOT_CHRONO_RELAY',
+          message: `Chronoscopes can only be constructed at Chrono Relay nodes.`,
+        };
+      }
+      if (node.hasChronoscope) {
+        return {
+          ok: false,
+          error: 'CHRONOSCOPE_ALREADY_BUILT',
+          message: `${node.name} already houses an active Deep-Time Chronoscope.`,
+        };
+      }
+      if (state.alloy < command.alloyCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_ALLOY',
+          message: `Need ${command.alloyCost} Alloy to build Chronoscope, have ${state.alloy}.`,
+        };
+      }
+      if (state.chronoCharge < command.chronoCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_CHRONO_CHARGE',
+          message: `Need ${command.chronoCost} Chrono-Charge to build Chronoscope, have ${state.chronoCharge}.`,
+        };
+      }
+
+      state.alloy -= command.alloyCost;
+      state.chronoCharge -= command.chronoCost;
+      node.hasChronoscope = true;
+      syncTemporalReachBonus(state, config);
+      return { ok: true };
+    }
+
+    case 'temporal_edit_cost': {
+      if (state.chronoCharge < command.chronoCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_CHRONO_CHARGE',
+          message: `Need ${command.chronoCost} Chrono-Charge for temporal edit, have ${state.chronoCharge}.`,
+        };
+      }
+      state.chronoCharge -= command.chronoCost;
+      return { ok: true };
+    }
+
+    case 'temporal_recall_departure': {
+      const node = state.nodes[command.nodeId];
+      if (!node) {
+        return {
+          ok: false,
+          error: 'NODE_NOT_FOUND',
+          message: `Relay node "${command.nodeId}" does not exist.`,
+        };
+      }
+      if (node.owner !== 'player' || !node.isChronoRelay) {
+        return {
+          ok: false,
+          error: 'NOT_CHRONO_RELAY',
+          message: `${node.name} must be a player-controlled Chrono Relay to recall units.`,
+        };
+      }
+      const recallSet = new Set(command.unitIds);
+      const foundCount = node.fleet.filter(
+        (u) =>
+          u.owner === 'player' &&
+          recallSet.has(u.id) &&
+          u.projectedFromTurn !== undefined,
+      ).length;
+      if (foundCount !== recallSet.size) {
+        return {
+          ok: false,
+          error: 'INVALID_UNIT_SELECTION',
+          message: 'One or more recalling anachronistic units were not stationed at the Chrono Relay.',
+        };
+      }
+      node.fleet = node.fleet.filter((u) => !recallSet.has(u.id));
+      return { ok: true };
+    }
+
+    case 'temporal_recall_arrival': {
+      if (state.chronoCharge < command.chronoCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_CHRONO_CHARGE',
+          message: `Need ${command.chronoCost} Chrono-Charge for forward recall, have ${state.chronoCharge}.`,
+        };
+      }
+      state.chronoCharge -= command.chronoCost;
+      const arrivalNode = findPlayerArrivalNode(state, command.fallbackNodeId);
+      if (!arrivalNode) {
+        return {
+          ok: false,
+          error: 'NOT_PLAYER_NODE',
+          message: 'No player-controlled node available to receive recalled units.',
+        };
+      }
+      const existingIds = new Set<string>();
+      for (const nId of state.nodeOrder) {
+        const n = state.nodes[nId];
+        if (!n) continue;
+        for (const u of n.fleet) existingIds.add(u.id);
+      }
+      for (const atk of state.pendingAttacks) {
+        for (const u of atk.units) existingIds.add(u.id);
+      }
+      for (const rawUnit of command.recalledUnits) {
+        if (existingIds.has(rawUnit.id)) continue;
+        const arrived = cloneUnit(rawUnit);
+        delete arrived.chronalDriftTurns;
+        arrived.movedThisTurn = true;
+        recomputeUnitEffectivePower(arrived, config);
+        arrivalNode.fleet.push(arrived);
+      }
+      return { ok: true };
+    }
+  }
+}
+
+function recomputeUnitEffectivePower(
+  unit: UnitInstance,
+  config: StrategicConfig,
+): void {
+  const basePower = config.unitArchetypes[unit.archetype].power;
+  const unmooredMult = unit.unmoored
+    ? (config.unmooredStatMultiplier ?? 0.65)
+    : 1;
+  const maxStacks = config.maxChronalDriftStacks ?? 4;
+  const driftStacks = Math.min(
+    maxStacks,
+    Math.max(0, unit.chronalDriftTurns ?? 0),
+  );
+  const driftPenalty =
+    driftStacks * (config.chronalDriftPenaltyPerTurn ?? 0.1);
+  const driftMult = Math.max(0.2, 1 - driftPenalty);
+  unit.power = Math.max(1, Math.round(basePower * unmooredMult * driftMult));
+}
+
+function syncTemporalReachBonus(
+  state: StrategicState,
+  config: StrategicConfig,
+): void {
+  const perNode = config.chronoscopeReachBonus ?? 4;
+  let count = 0;
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    if (node && node.owner === 'player' && node.hasChronoscope) {
+      count += 1;
+    }
+  }
+  const bonus = count * perNode;
+  if (bonus > 0) {
+    state.temporalReachBonus = bonus;
+  } else if (state.temporalReachBonus !== undefined) {
+    delete state.temporalReachBonus;
+  }
+}
+
+function findPlayerArrivalNode(
+  state: StrategicState,
+  preferredNodeId: string,
+): StrategicNodeState | undefined {
+  const preferred = state.nodes[preferredNodeId];
+  if (preferred && preferred.owner === 'player') {
+    return preferred;
+  }
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    if (node && node.owner === 'player' && node.isHomeworld) {
+      return node;
+    }
+  }
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    if (node && node.owner === 'player') {
+      return node;
+    }
+  }
+  return undefined;
+}
+
+function applyReinforceInterventionsForTurn(
+  state: StrategicState,
+  interventions: readonly TemporalInterventionRecord[],
+): void {
+  for (const intervention of interventions) {
+    if (intervention.kind !== 'reinforce') continue;
+    const node = state.nodes[intervention.targetNodeId];
+    if (node && node.owner === 'player') {
+      const existingIds = new Set(node.fleet.map((u) => u.id));
+      for (const injected of intervention.injectedUnits) {
+        if (!existingIds.has(injected.id)) {
+          node.fleet.push(cloneUnit(injected));
+          existingIds.add(injected.id);
+        }
+      }
+    }
   }
 }
 
@@ -750,12 +1018,10 @@ function markInjectedUnitUnmoored(
   injectedUnitId: string,
   config: StrategicConfig,
 ): void {
-  const multiplier = config.unmooredStatMultiplier ?? 0.65;
   const applyDebuff = (unit: UnitInstance) => {
     if (unit.id === injectedUnitId) {
       unit.unmoored = true;
-      const basePower = config.unitArchetypes[unit.archetype].power;
-      unit.power = Math.max(1, Math.round(basePower * multiplier));
+      recomputeUnitEffectivePower(unit, config);
     }
   };
 
@@ -778,6 +1044,7 @@ function applyDownstreamCommandsForTurn(
   commands: readonly TurnCommand[],
   turn: number,
   config: StrategicConfig,
+  missingRecallUnitKeys?: Set<string>,
 ): {
   keptCommands: TurnCommand[];
   disruptions: CausalDisruption[];
@@ -792,6 +1059,7 @@ function applyDownstreamCommandsForTurn(
       cmd.type === 'produce_unit' ||
       cmd.type === 'cancel_production' ||
       cmd.type === 'deploy_anchor' ||
+      cmd.type === 'upgrade_chronoscope' ||
       cmd.type === 'borrow_from_future'
     ) {
       const res = applyCommandToState(state, cmd, config);
@@ -806,6 +1074,103 @@ function applyDownstreamCommandsForTurn(
           reason: res.message,
         });
       }
+      continue;
+    }
+
+    if (cmd.type === 'temporal_edit_cost') {
+      if (state.chronoCharge < cmd.chronoCost) {
+        disruptions.push({
+          turn,
+          commandType: cmd.type,
+          status: 'clamped',
+          reason: `Chrono-Charge shortfall for historical edit on Turn ${turn} (${state.chronoCharge} < ${cmd.chronoCost}); clamped to 0.`,
+        });
+        state.chronoCharge = 0;
+      } else {
+        state.chronoCharge -= cmd.chronoCost;
+      }
+      keptCommands.push(cloneCommand(cmd));
+      continue;
+    }
+
+    if (cmd.type === 'temporal_recall_departure') {
+      const node = state.nodes[cmd.nodeId];
+      if (!node || node.owner !== 'player' || !node.isChronoRelay) {
+        for (const uid of cmd.unitIds) {
+          missingRecallUnitKeys?.add(`${cmd.recallId}:${uid}`);
+        }
+        disruptions.push({
+          turn,
+          commandType: cmd.type,
+          nodeId: cmd.nodeId,
+          status: 'skipped',
+          reason: `Chrono Relay "${cmd.nodeId}" was no longer player-controlled on Turn ${turn}.`,
+        });
+        continue;
+      }
+      const recallSet = new Set(cmd.unitIds);
+      const departedIds = new Set<string>();
+      for (const u of node.fleet) {
+        if (u.owner === 'player' && recallSet.has(u.id)) {
+          departedIds.add(u.id);
+        }
+      }
+      node.fleet = node.fleet.filter((u) => !departedIds.has(u.id));
+      for (const uid of cmd.unitIds) {
+        if (!departedIds.has(uid)) {
+          missingRecallUnitKeys?.add(`${cmd.recallId}:${uid}`);
+        }
+      }
+      if (departedIds.size < cmd.unitIds.length) {
+        disruptions.push({
+          turn,
+          commandType: cmd.type,
+          nodeId: cmd.nodeId,
+          status: departedIds.size > 0 ? 'clamped' : 'skipped',
+          reason: `Recalled ${departedIds.size} of ${cmd.unitIds.length} unit(s) from ${node.name} on Turn ${turn}.`,
+        });
+      }
+      keptCommands.push(cloneCommand(cmd));
+      continue;
+    }
+
+    if (cmd.type === 'temporal_recall_arrival') {
+      if (state.chronoCharge < cmd.chronoCost) {
+        disruptions.push({
+          turn,
+          commandType: cmd.type,
+          nodeId: cmd.fallbackNodeId,
+          status: 'clamped',
+          reason: `Chrono-Charge shortfall for forward recall on Turn ${turn}; clamped to 0.`,
+        });
+        state.chronoCharge = 0;
+      } else {
+        state.chronoCharge -= cmd.chronoCost;
+      }
+      const arrivalNode = findPlayerArrivalNode(state, cmd.fallbackNodeId);
+      if (arrivalNode) {
+        const existingIds = new Set<string>();
+        for (const nId of state.nodeOrder) {
+          const n = state.nodes[nId];
+          if (!n) continue;
+          for (const u of n.fleet) existingIds.add(u.id);
+        }
+        for (const atk of state.pendingAttacks) {
+          for (const u of atk.units) existingIds.add(u.id);
+        }
+        for (const rawUnit of cmd.recalledUnits) {
+          if (existingIds.has(rawUnit.id)) continue;
+          const arrived = cloneUnit(rawUnit);
+          delete arrived.chronalDriftTurns;
+          arrived.movedThisTurn = true;
+          if (missingRecallUnitKeys?.has(`${cmd.recallId}:${arrived.id}`)) {
+            arrived.unmoored = true;
+          }
+          recomputeUnitEffectivePower(arrived, config);
+          arrivalNode.fleet.push(arrived);
+        }
+      }
+      keptCommands.push(cloneCommand(cmd));
       continue;
     }
 
@@ -1036,11 +1401,7 @@ function deriveDeterministicBattleSeed(
   targetTurn: number,
   targetNodeId: string,
 ): number {
-  let hash = (rngState ^ Math.imul(targetTurn, 0x9e3779b1)) >>> 0;
-  for (let i = 0; i < targetNodeId.length; i += 1) {
-    hash = Math.imul(hash ^ targetNodeId.charCodeAt(i), 0x01000193) >>> 0;
-  }
-  return normalizeSeed(hash);
+  return hashSpatialTemporalSeed(rngState, targetTurn, `battle:${targetNodeId}`);
 }
 
 function buildAttackerGroupsForNode(
@@ -1064,8 +1425,11 @@ function buildAttackerGroupsForNode(
     group.attackerUnits.push(...cloneUnits(attack.units));
   }
 
+  const targetOwner = state.nodes[nodeId]?.owner;
   const nodeInterventions = interventionsForTurn.filter(
-    (intervention) => intervention.targetNodeId === nodeId,
+    (intervention) =>
+      intervention.targetNodeId === nodeId &&
+      (intervention.kind !== 'reinforce' || targetOwner !== 'player'),
   );
   const injectedUnits = nodeInterventions.flatMap((intervention) =>
     cloneUnits(intervention.injectedUnits),
@@ -1106,6 +1470,9 @@ function applyBattleRecordToNode(
     node.defenseTier = 1;
     node.minorTurnsHeld = 0;
     node.isAnchored = false;
+    if (node.hasChronoscope) {
+      node.hasChronoscope = false;
+    }
     node.paradoxStunTurns = 0;
     node.productionQueue = [];
     node.fleet = cloneUnits(battleRecord.survivingAttackers);
@@ -1176,8 +1543,12 @@ function finalizeTurnEndPostBattles(
     if (activeJob.turnsRemaining <= 0) {
       node.productionQueue.shift();
       const arch = config.unitArchetypes[activeJob.archetype];
+      const unitId = activeJob.resultUnitId ?? `unit_${state.nextUnitSeq}`;
+      if (!activeJob.resultUnitId) {
+        state.nextUnitSeq += 1;
+      }
       node.fleet.push({
-        id: `unit_${state.nextUnitSeq}`,
+        id: unitId,
         archetype: arch.id,
         owner: node.owner,
         power: arch.power,
@@ -1186,7 +1557,6 @@ function finalizeTurnEndPostBattles(
         movedThisTurn: false,
         unmoored: false,
       });
-      state.nextUnitSeq += 1;
     }
   }
 
@@ -1214,14 +1584,40 @@ function finalizeTurnEndPostBattles(
     state.chronoCharge += playerChronoGain;
   }
 
-  // Phase 5: Cure Unmoored units held idle at controlled Chrono Relays.
+  // Phase 5: Cure Unmoored / Chronal Drift at idle Chrono Relays; accumulate Chronal Drift on anachronistic jumpers elsewhere.
   for (const nodeId of state.nodeOrder) {
     const node = state.nodes[nodeId];
-    if (!node || node.owner !== 'player' || !node.isChronoRelay) continue;
+    if (!node || node.owner !== 'player') continue;
     for (const unit of node.fleet) {
-      if (unit.owner === 'player' && unit.unmoored && !unit.movedThisTurn) {
-        unit.unmoored = false;
-        unit.power = config.unitArchetypes[unit.archetype].power;
+      if (unit.owner !== 'player') continue;
+      const idleAtRelay = node.isChronoRelay && !unit.movedThisTurn;
+      if (idleAtRelay) {
+        let changed = false;
+        if (unit.unmoored) {
+          unit.unmoored = false;
+          changed = true;
+        }
+        if (unit.chronalDriftTurns !== undefined) {
+          delete unit.chronalDriftTurns;
+          changed = true;
+        }
+        if (changed) {
+          recomputeUnitEffectivePower(unit, config);
+        }
+      } else if (
+        !node.isChronoRelay &&
+        unit.projectedFromTurn !== undefined &&
+        state.turn < unit.projectedFromTurn
+      ) {
+        const maxStacks = config.maxChronalDriftStacks ?? 4;
+        const nextStacks = Math.min(
+          maxStacks,
+          (unit.chronalDriftTurns ?? 0) + 1,
+        );
+        if (nextStacks > 0) {
+          unit.chronalDriftTurns = nextStacks;
+          recomputeUnitEffectivePower(unit, config);
+        }
       }
     }
   }
@@ -1256,6 +1652,7 @@ function finalizeTurnEndPostBattles(
     }
   }
 
+  syncTemporalReachBonus(state, config);
   state.matchStatus = evaluateMatchStatus(state, config);
   state.turn += 1;
 }
@@ -2036,7 +2433,12 @@ export class StrategicTimelineEngine {
   private presentState: StrategicState;
   private readonly turnRecords: Map<number, TurnRecord>;
   private nextInterventionSeq: number;
+  private nextHistoricalEditSeq: number;
+  private nextWaveSeq: number;
+  private activeWaves: InternalTimeWave[];
+  private lastWaveImpactRipple: TimelineRippleSummary | null;
   private activeTurnResolution: ActiveTurnResolution | null;
+  private activeWaveStepSession: ActiveWaveStepSession | null;
   private activeCascadeResolution: ActiveCascadeResolution | null;
 
   constructor(options: StrategicEngineOptions = {}) {
@@ -2059,7 +2461,12 @@ export class StrategicTimelineEngine {
       crystallized: false,
     });
     this.nextInterventionSeq = 1;
+    this.nextHistoricalEditSeq = 1;
+    this.nextWaveSeq = 1;
+    this.activeWaves = [];
+    this.lastWaveImpactRipple = null;
     this.activeTurnResolution = null;
+    this.activeWaveStepSession = null;
     this.activeCascadeResolution = null;
   }
 
@@ -2083,6 +2490,62 @@ export class StrategicTimelineEngine {
     return this.presentState.matchStatus;
   }
 
+  public isInContestedCollapse(): boolean {
+    return Boolean(this.presentState.contestedCollapse);
+  }
+
+  public getMaxCrystallizationHorizon(): number {
+    return Math.max(
+      this.config.eventHorizonTurns,
+      this.config.maxCrystallizationHorizon ?? this.config.eventHorizonTurns,
+    );
+  }
+
+  public getPlayerTemporalReach(
+    state: StrategicState = this.presentState,
+  ): number {
+    const profile = this.config.factionProfiles?.[state.playerFaction];
+    const baseReach =
+      profile?.startingTemporalReach ?? this.config.eventHorizonTurns;
+    const bonus = state.temporalReachBonus ?? 0;
+    return Math.min(this.getMaxCrystallizationHorizon(), baseReach + bonus);
+  }
+
+  public getWaveSpeedTurnsPerRound(): number {
+    return Math.max(2, this.config.waveSpeedTurnsPerRound ?? 3);
+  }
+
+  public getActiveTimeWaves(): TimeWaveRecord[] {
+    const presentTurn = this.presentState.turn;
+    return [...this.activeWaves]
+      .sort((a, b) => a.currentCrestTurn - b.currentCrestTurn)
+      .map((w) => this.toPublicTimeWaveRecord(w, presentTurn));
+  }
+
+  public getLastWaveImpactRipple(): TimelineRippleSummary | null {
+    return this.lastWaveImpactRipple
+      ? {
+          ...this.lastWaveImpactRipple,
+          flippedNodeIds: [...this.lastWaveImpactRipple.flippedNodeIds],
+          nodeDiffs: this.lastWaveImpactRipple.nodeDiffs.map((d) => ({ ...d })),
+          turnTraces: this.lastWaveImpactRipple.turnTraces.map((tr) => ({
+            turn: tr.turn,
+            battleChanges: tr.battleChanges.map((b) => ({ ...b })),
+            ownershipChanges: tr.ownershipChanges.map((o) => ({ ...o })),
+            disruptedCommands: tr.disruptedCommands.map((c) => ({ ...c })),
+          })),
+          paradoxEvents: this.lastWaveImpactRipple.paradoxEvents.map((p) => ({
+            ...p,
+          })),
+          economyBreakdown: { ...this.lastWaveImpactRipple.economyBreakdown },
+        }
+      : null;
+  }
+
+  public clearLastWaveImpactRipple(): void {
+    this.lastWaveImpactRipple = null;
+  }
+
   public getPresentState(): StrategicState {
     if (this.activeTurnResolution) {
       return cloneState(this.activeTurnResolution.simState);
@@ -2094,9 +2557,17 @@ export class StrategicTimelineEngine {
   }
 
   public getPendingTurnBattle(): PendingTurnBattle | null {
-    return this.activeTurnResolution?.currentPendingBattle
-      ? clonePendingTurnBattle(this.activeTurnResolution.currentPendingBattle)
-      : null;
+    if (this.activeTurnResolution?.currentPendingBattle) {
+      return clonePendingTurnBattle(
+        this.activeTurnResolution.currentPendingBattle,
+      );
+    }
+    if (this.activeWaveStepSession?.activeTask?.pendingWaveBattle) {
+      return clonePendingTurnBattle(
+        this.activeWaveStepSession.activeTask.pendingWaveBattle,
+      );
+    }
+    return null;
   }
 
   public getPendingCascadeBattle(): PendingCascadeBattle | null {
@@ -2129,7 +2600,7 @@ export class StrategicTimelineEngine {
       return false;
     }
     const turnsBack = currentTurn - turn;
-    if (turnsBack > this.config.eventHorizonTurns) {
+    if (turnsBack > this.getPlayerTemporalReach()) {
       return false;
     }
     const record = this.turnRecords.get(turn);
@@ -2141,6 +2612,186 @@ export class StrategicTimelineEngine {
     return record ? record.crystallized : false;
   }
 
+  public isTurnUnderWaveProjection(turn: number): boolean {
+    if (turn >= this.presentState.turn || this.activeWaves.length === 0) {
+      return false;
+    }
+    const minCrest = Math.min(
+      ...this.activeWaves.map((w) => w.currentCrestTurn),
+    );
+    return turn >= minCrest;
+  }
+
+  /**
+   * Returns the live commandable state for `turn`:
+   * - For `turn >= currentTurn`, returns Present state.
+   * - For `turn < currentTurn`, returns `turn`'s post-command pre-battle planning state,
+   *   incorporating optimistic upstream projections from any active Time Waves at `crest <= turn`.
+   */
+  public getTurnPlanningState(turn: number): StrategicState {
+    const currentTurn = this.presentState.turn;
+    if (turn >= currentTurn) {
+      return this.getPresentState();
+    }
+    const clamped = Math.max(1, turn);
+    const targetRec = this.turnRecords.get(clamped);
+    if (!targetRec) {
+      return this.getPresentState();
+    }
+
+    const upstreamWaves = this.activeWaves.filter(
+      (w) => w.currentCrestTurn <= clamped,
+    );
+    if (upstreamWaves.length === 0) {
+      return this.simulateTurnPreBattle(targetRec);
+    }
+
+    const minCrest = Math.min(...upstreamWaves.map((w) => w.currentCrestTurn));
+    const startRec = this.turnRecords.get(minCrest);
+    if (!startRec) {
+      return this.simulateTurnPreBattle(targetRec);
+    }
+
+    const missingRecallKeys = new Set<string>();
+    let simState = cloneState(startRec.startSnapshot);
+
+    for (let t = minCrest; t < clamped; t += 1) {
+      const rec = this.turnRecords.get(t);
+      if (!rec) break;
+      applyReinforceInterventionsForTurn(simState, rec.interventions);
+      applyDownstreamCommandsForTurn(
+        simState,
+        rec.commands,
+        t,
+        this.config,
+        missingRecallKeys,
+      );
+      planRivalTurn(simState, this.config);
+      const pendingIntercepts = extractHeadOnIntercepts(simState);
+      const resolution: ActiveTurnResolution = {
+        completedTurn: t,
+        simState,
+        interventionsForTurn: rec.interventions,
+        battleOverridesForTurn: rec.battleOverrides ?? [],
+        newBattleOverrides: [],
+        pendingIntercepts,
+        activeInterceptSpec: null,
+        nodeIndex: 0,
+        nodeGroupsPrepared: false,
+        remainingGroups: [],
+        currentPendingBattle: null,
+        battles: [],
+      };
+      stepTurnResolution(resolution, this.config, { interactive: false });
+    }
+
+    applyReinforceInterventionsForTurn(simState, targetRec.interventions);
+    applyDownstreamCommandsForTurn(
+      simState,
+      targetRec.commands,
+      clamped,
+      this.config,
+      missingRecallKeys,
+    );
+    return simState;
+  }
+
+  /**
+   * Projects what the Present state would look like if all active in-flight Time Waves
+   * reached the Present right now via deterministic auto-resolve.
+   */
+  public getProjectedPresentAfterWaves(): StrategicState {
+    if (this.activeWaves.length === 0) {
+      return cloneState(this.presentState);
+    }
+    const currentTurn = this.presentState.turn;
+    const minCrest = Math.min(
+      ...this.activeWaves.map((w) => w.currentCrestTurn),
+    );
+    const startRec = this.turnRecords.get(minCrest);
+    if (!startRec) {
+      return cloneState(this.presentState);
+    }
+
+    const missingRecallKeys = new Set<string>();
+    const simState = cloneState(startRec.startSnapshot);
+
+    for (let t = minCrest; t < currentTurn; t += 1) {
+      const rec = this.turnRecords.get(t);
+      if (!rec) break;
+      applyReinforceInterventionsForTurn(simState, rec.interventions);
+      applyDownstreamCommandsForTurn(
+        simState,
+        rec.commands,
+        t,
+        this.config,
+        missingRecallKeys,
+      );
+      planRivalTurn(simState, this.config);
+      const pendingIntercepts = extractHeadOnIntercepts(simState);
+      const resolution: ActiveTurnResolution = {
+        completedTurn: t,
+        simState,
+        interventionsForTurn: rec.interventions,
+        battleOverridesForTurn: rec.battleOverrides ?? [],
+        newBattleOverrides: [],
+        pendingIntercepts,
+        activeInterceptSpec: null,
+        nodeIndex: 0,
+        nodeGroupsPrepared: false,
+        remainingGroups: [],
+        currentPendingBattle: null,
+        battles: [],
+      };
+      stepTurnResolution(resolution, this.config, { interactive: false });
+    }
+
+    const presentRec = this.turnRecords.get(currentTurn);
+    if (presentRec) {
+      applyReinforceInterventionsForTurn(simState, presentRec.interventions);
+      applyDownstreamCommandsForTurn(
+        simState,
+        presentRec.commands,
+        currentTurn,
+        this.config,
+        missingRecallKeys,
+      );
+    }
+
+    return simState;
+  }
+
+  public getWaveImpactPreview(): WaveNodeImpactPreview[] {
+    if (this.activeWaves.length === 0) {
+      return [];
+    }
+    const present = this.presentState;
+    const projected = this.getProjectedPresentAfterWaves();
+    const waves = this.getActiveTimeWaves();
+    const earliestEtaTurns = Math.min(...waves.map((w) => w.etaTurns));
+
+    const previews: WaveNodeImpactPreview[] = [];
+    for (const nodeId of present.nodeOrder) {
+      const nowNode = present.nodes[nodeId];
+      const projNode = projected.nodes[nodeId];
+      if (!nowNode || !projNode) continue;
+      const ownershipWillFlip = nowNode.owner !== projNode.owner;
+      if (ownershipWillFlip || nowNode.fleet.length !== projNode.fleet.length) {
+        previews.push({
+          nodeId,
+          nodeName: nowNode.name,
+          ownerNow: nowNode.owner,
+          projectedOwner: projNode.owner,
+          ownershipWillFlip,
+          fleetCountNow: nowNode.fleet.length,
+          projectedFleetCount: projNode.fleet.length,
+          earliestEtaTurns,
+        });
+      }
+    }
+    return previews;
+  }
+
   private guardPlayerCommand(): ActionResult<Record<string, never>> | null {
     if (this.presentState.matchStatus !== 'ongoing') {
       return {
@@ -2149,11 +2800,29 @@ export class StrategicTimelineEngine {
         message: 'Match has already ended.',
       };
     }
-    if (this.activeTurnResolution || this.activeCascadeResolution) {
+    if (
+      this.activeTurnResolution ||
+      this.activeWaveStepSession ||
+      this.activeCascadeResolution
+    ) {
       return {
         ok: false,
         error: 'TURN_RESOLUTION_PENDING',
         message: 'Resolve pending battles before issuing new commands.',
+      };
+    }
+    return null;
+  }
+
+  private guardTemporalAction(): ActionResult<Record<string, never>> | null {
+    const base = this.guardPlayerCommand();
+    if (base) return base;
+    if (this.presentState.contestedCollapse) {
+      return {
+        ok: false,
+        error: 'TEMPORAL_CORE_OFFLINE',
+        message:
+          'Homeworld Temporal Core is occupied! Hold out until active Time Waves impact the Present.',
       };
     }
     return null;
@@ -2295,7 +2964,7 @@ export class StrategicTimelineEngine {
     debt: TemporalDebtEntry;
     state: StrategicState;
   }> {
-    const guard = this.guardPlayerCommand();
+    const guard = this.guardTemporalAction();
     if (guard && !guard.ok) return guard;
 
     const command: TurnCommand = {
@@ -2319,6 +2988,927 @@ export class StrategicTimelineEngine {
       debt: result.borrowedDebt!,
       state: cloneState(this.presentState),
     };
+  }
+
+  /**
+   * Builds a Deep-Time Chronoscope at an owned Chrono Relay node in the Present,
+   * expanding the player faction's Temporal Reach toward `maxCrystallizationHorizon`.
+   */
+  public upgradeChronoscope(
+    nodeId: string,
+  ): ActionResult<{ newReach: number; state: StrategicState }> {
+    const guard = this.guardTemporalAction();
+    if (guard && !guard.ok) return guard;
+
+    const currentReach = this.getPlayerTemporalReach();
+    const maxHorizon = this.getMaxCrystallizationHorizon();
+    if (currentReach >= maxHorizon) {
+      return {
+        ok: false,
+        error: 'MAX_HORIZON_REACHED',
+        message: `Temporal Reach is already at the universe crystallization cap (${maxHorizon} turns).`,
+      };
+    }
+
+    const command: TurnCommand = {
+      type: 'upgrade_chronoscope',
+      nodeId,
+      alloyCost: this.config.chronoscopeAlloyCost ?? 40,
+      chronoCost: this.config.chronoscopeChronoCost ?? 12,
+      reachBonus: this.config.chronoscopeReachBonus ?? 4,
+    };
+    const result = applyCommandToState(this.presentState, command, this.config);
+    if (!result.ok) {
+      return result;
+    }
+
+    const currentRecord = this.turnRecords.get(this.presentState.turn);
+    if (currentRecord) {
+      currentRecord.commands.push(command);
+    }
+
+    return {
+      ok: true,
+      newReach: this.getPlayerTemporalReach(),
+      state: cloneState(this.presentState),
+    };
+  }
+
+  /**
+   * Dual-Resource cost calculator for executing any strategic command on a mutable past turn:
+   * - Validates local historical Alloy/units/queue on `getTurnPlanningState(targetTurn)`
+   * - Prices Present Chrono-Charge by temporal depth, action weight/mass, scars, and anchor discount.
+   */
+  public calculateHistoricalCommandCost(
+    targetTurn: number,
+    spec: HistoricalActionSpec,
+  ): ActionResult<HistoricalCommandCostBreakdown> {
+    const currentTurn = this.presentState.turn;
+    if (
+      !Number.isInteger(targetTurn) ||
+      targetTurn < 1 ||
+      targetTurn >= currentTurn
+    ) {
+      return {
+        ok: false,
+        error: 'INVALID_TARGET_TURN',
+        message: `Target turn ${targetTurn} must be a past turn in [1, ${currentTurn - 1}].`,
+      };
+    }
+
+    const turnsBack = currentTurn - targetTurn;
+    const reach = this.getPlayerTemporalReach();
+    const targetRecord = this.turnRecords.get(targetTurn);
+    if (turnsBack > reach || !targetRecord) {
+      return {
+        ok: false,
+        error: 'PAST_EVENT_HORIZON',
+        message: `Target turn ${targetTurn} is ${turnsBack} turns back, exceeding your ${reach}-turn Temporal Reach.`,
+      };
+    }
+
+    if (targetRecord.crystallized) {
+      return {
+        ok: false,
+        error: 'CRYSTALLIZED_TURN',
+        message: `Turn ${targetTurn} has already crystallized into permanent history.`,
+      };
+    }
+
+    const planningState = this.getTurnPlanningState(targetTurn);
+    const profile = this.getFactionProfile();
+    const depthMultiplier =
+      profile && turnsBack > profile.shallowHorizonTurns
+        ? 1 +
+          (turnsBack - profile.shallowHorizonTurns) *
+            profile.deepJumpPenaltyPerTurn
+        : 1;
+    const anchorDiscount = this.config.anchorLaunchDiscount ?? 0.75;
+
+    let actionMass = 1;
+    let historicalAlloyCost = 0;
+    let historicalAlloyRefund = 0;
+    let rawChrono = 1;
+    let focusNodeId: string | undefined;
+    let anchorDiscountApplied = false;
+
+    switch (spec.type) {
+      case 'produce_unit': {
+        const node = planningState.nodes[spec.nodeId];
+        if (!node) {
+          return {
+            ok: false,
+            error: 'NODE_NOT_FOUND',
+            message: `Node "${spec.nodeId}" does not exist.`,
+          };
+        }
+        if (node.owner !== 'player') {
+          return {
+            ok: false,
+            error: 'NOT_PLAYER_NODE',
+            message: `${node.name} was not player-controlled on Turn ${targetTurn}.`,
+          };
+        }
+        if (
+          profile &&
+          !profile.buildableArchetypes.includes(spec.archetype)
+        ) {
+          return {
+            ok: false,
+            error: 'INVALID_ARCHETYPE_FOR_FACTION',
+            message: `${profile.name} cannot manufacture ${spec.archetype}.`,
+          };
+        }
+        if (node.productionQueue.length >= this.config.maxProductionQueuePerNode) {
+          return {
+            ok: false,
+            error: 'PRODUCTION_QUEUE_FULL',
+            message: `${node.name} production queue on Turn ${targetTurn} is full (${this.config.maxProductionQueuePerNode} max).`,
+          };
+        }
+        const arch = this.config.unitArchetypes[spec.archetype];
+        if (planningState.alloy < arch.alloyCost) {
+          return {
+            ok: false,
+            error: 'INSUFFICIENT_ALLOY',
+            message: `Turn ${targetTurn} local Alloy insufficient: need ${arch.alloyCost}A for ${arch.name}, had ${planningState.alloy}A.`,
+          };
+        }
+        focusNodeId = node.id;
+        actionMass = arch.mass;
+        historicalAlloyCost = arch.alloyCost;
+        const rate = this.config.historicalProduceChronoPerMass ?? 2;
+        rawChrono = actionMass * turnsBack * rate;
+        if (node.isAnchored) {
+          anchorDiscountApplied = true;
+        }
+        break;
+      }
+
+      case 'cancel_production': {
+        const node = planningState.nodes[spec.nodeId];
+        if (!node) {
+          return {
+            ok: false,
+            error: 'NODE_NOT_FOUND',
+            message: `Node "${spec.nodeId}" does not exist.`,
+          };
+        }
+        if (node.owner !== 'player') {
+          return {
+            ok: false,
+            error: 'NOT_PLAYER_NODE',
+            message: `${node.name} was not player-controlled on Turn ${targetTurn}.`,
+          };
+        }
+        const job = node.productionQueue.find((j) => j.id === spec.jobId);
+        if (!job) {
+          return {
+            ok: false,
+            error: 'PRODUCTION_JOB_NOT_FOUND',
+            message: `Production job "${spec.jobId}" was not found at ${node.name} on Turn ${targetTurn}.`,
+          };
+        }
+        focusNodeId = node.id;
+        actionMass = 1;
+        historicalAlloyRefund = job.costPaid;
+        rawChrono =
+          turnsBack * (this.config.historicalCancelBaseChrono ?? 1);
+        if (node.isAnchored) {
+          anchorDiscountApplied = true;
+        }
+        break;
+      }
+
+      case 'dispatch_fleet': {
+        const fromNode = planningState.nodes[spec.fromNodeId];
+        const toNode = planningState.nodes[spec.toNodeId];
+        if (!fromNode || !toNode) {
+          return {
+            ok: false,
+            error: 'NODE_NOT_FOUND',
+            message: `Invalid route "${spec.fromNodeId}" -> "${spec.toNodeId}".`,
+          };
+        }
+        if (fromNode.owner !== 'player') {
+          return {
+            ok: false,
+            error: 'NOT_PLAYER_NODE',
+            message: `${fromNode.name} was not player-controlled on Turn ${targetTurn}.`,
+          };
+        }
+        if (!fromNode.neighbors.includes(toNode.id)) {
+          return {
+            ok: false,
+            error: 'NOT_ADJACENT',
+            message: `Node "${toNode.name}" is not adjacent to "${fromNode.name}".`,
+          };
+        }
+        if (toNode.isHomeworld && toNode.owner !== 'player') {
+          return {
+            ok: false,
+            error: 'HOMEWORLD_ANCHORED',
+            message: `Enemy Homeworld "${toNode.name}" is anchored to the Present and cannot be assaulted in past turns.`,
+          };
+        }
+        if (spec.unitIds.length === 0) {
+          return {
+            ok: false,
+            error: 'INVALID_UNIT_SELECTION',
+            message: 'Select at least one historical unit to dispatch.',
+          };
+        }
+        const unique = new Set(spec.unitIds);
+        if (unique.size !== spec.unitIds.length) {
+          return {
+            ok: false,
+            error: 'INVALID_UNIT_SELECTION',
+            message: 'Duplicate unit IDs in historical fleet dispatch.',
+          };
+        }
+        let massSum = 0;
+        for (const uid of spec.unitIds) {
+          const found = fromNode.fleet.find(
+            (u) => u.id === uid && u.owner === 'player',
+          );
+          if (!found) {
+            return {
+              ok: false,
+              error: 'INVALID_UNIT_SELECTION',
+              message: `Unit "${uid}" was not stationed at ${fromNode.name} on Turn ${targetTurn}.`,
+            };
+          }
+          if (found.movedThisTurn) {
+            return {
+              ok: false,
+              error: 'UNIT_ALREADY_MOVED',
+              message: `Unit "${uid}" already moved on Turn ${targetTurn}.`,
+            };
+          }
+          massSum += found.mass;
+        }
+        focusNodeId = fromNode.id;
+        actionMass = massSum;
+        const rate = this.config.historicalDispatchChronoPerMass ?? 1.5;
+        rawChrono = actionMass * turnsBack * rate;
+        if (fromNode.isAnchored) {
+          anchorDiscountApplied = true;
+        }
+        break;
+      }
+
+      case 'cancel_dispatch': {
+        const matchedIdx = this.findMatchingDispatchCommandIndex(
+          targetRecord,
+          spec.fromNodeId,
+          spec.toNodeId,
+          spec.commandIndex,
+        );
+        if (matchedIdx === -1) {
+          return {
+            ok: false,
+            error: 'ORDER_NOT_FOUND',
+            message: `No matching fleet dispatch order found from "${spec.fromNodeId}" on Turn ${targetTurn}.`,
+          };
+        }
+        focusNodeId = spec.fromNodeId;
+        actionMass = 1;
+        rawChrono =
+          turnsBack * (this.config.historicalCancelBaseChrono ?? 1);
+        if (planningState.nodes[spec.fromNodeId]?.isAnchored) {
+          anchorDiscountApplied = true;
+        }
+        break;
+      }
+
+      case 'deploy_anchor': {
+        if (profile && !profile.canDeployChronalAnchor) {
+          return {
+            ok: false,
+            error: 'FACTION_ABILITY_LOCKED',
+            message: `${profile.name} cannot deploy Chronal Anchors.`,
+          };
+        }
+        const node = planningState.nodes[spec.nodeId];
+        if (!node) {
+          return {
+            ok: false,
+            error: 'NODE_NOT_FOUND',
+            message: `Node "${spec.nodeId}" does not exist.`,
+          };
+        }
+        if (node.owner !== 'player') {
+          return {
+            ok: false,
+            error: 'NOT_PLAYER_NODE',
+            message: `${node.name} was not player-controlled on Turn ${targetTurn}.`,
+          };
+        }
+        if (node.isAnchored) {
+          return {
+            ok: false,
+            error: 'NODE_ALREADY_ANCHORED',
+            message: `${node.name} already has a Chronal Anchor on Turn ${targetTurn}.`,
+          };
+        }
+        const alloyCost = this.config.anchorAlloyCost ?? 25;
+        if (planningState.alloy < alloyCost) {
+          return {
+            ok: false,
+            error: 'INSUFFICIENT_ALLOY',
+            message: `Turn ${targetTurn} local Alloy insufficient: need ${alloyCost}A for Chronal Anchor, had ${planningState.alloy}A.`,
+          };
+        }
+        focusNodeId = node.id;
+        actionMass = 2;
+        historicalAlloyCost = alloyCost;
+        rawChrono = (this.config.anchorChronoCost ?? 10) + turnsBack * 2;
+        break;
+      }
+    }
+
+    const baseChronoCost = Math.max(1, Math.ceil(rawChrono));
+    const discounted = anchorDiscountApplied
+      ? rawChrono * anchorDiscount
+      : rawChrono;
+    const scarCount = focusNodeId
+      ? targetRecord.interventions.filter((i) => i.targetNodeId === focusNodeId)
+          .length
+      : 0;
+    const scarMultiplier = 1 + scarCount;
+    const chronoCost = Math.max(
+      1,
+      Math.ceil(discounted * depthMultiplier * scarMultiplier),
+    );
+
+    return {
+      ok: true,
+      targetTurn,
+      turnsBack,
+      actionType: spec.type,
+      actionMass,
+      historicalAlloyCost,
+      historicalAlloyRefund,
+      baseChronoCost,
+      depthMultiplier,
+      scarCount,
+      scarMultiplier,
+      anchorDiscountApplied,
+      chronoCost,
+    };
+  }
+
+  /**
+   * Executes a command directly on a mutable past turn (`targetTurn`), deducting Chrono-Charge
+   * immediately from the Present and spawning/attaching to a finite-speed Time Wave.
+   */
+  public issueHistoricalCommand(
+    targetTurn: number,
+    spec: HistoricalActionSpec,
+  ): ActionResult<{
+    chronoCost: number;
+    wave: TimeWaveRecord;
+    turnState: StrategicState;
+    presentState: StrategicState;
+  }> {
+    const guard = this.guardTemporalAction();
+    if (guard && !guard.ok) return guard;
+
+    const costCheck = this.calculateHistoricalCommandCost(targetTurn, spec);
+    if (!costCheck.ok) {
+      return costCheck;
+    }
+
+    if (this.presentState.chronoCharge < costCheck.chronoCost) {
+      return {
+        ok: false,
+        error: 'INSUFFICIENT_CHRONO_CHARGE',
+        message: `Need ${costCheck.chronoCost} Chrono-Charge for Turn ${targetTurn} ${spec.type}, have ${this.presentState.chronoCharge}.`,
+      };
+    }
+
+    const targetRecord = this.turnRecords.get(targetTurn)!;
+    const currentTurn = this.presentState.turn;
+    const editId = `hist_${this.nextHistoricalEditSeq}`;
+    this.nextHistoricalEditSeq += 1;
+
+    // Check whether this command could execute on the unprojected pre-wave snapshot of targetTurn.
+    const unprojectedPreWaveState = this.simulateTurnPreBattle(targetRecord);
+    let executableWithoutUpstreamWave = false;
+    let histCommandToAppend: TurnCommand | null = null;
+    let summary = `T${targetTurn} Historical Edit`;
+
+    switch (spec.type) {
+      case 'produce_unit': {
+        const arch = this.config.unitArchetypes[spec.archetype];
+        const testCmd: TurnCommand = {
+          type: 'produce_unit',
+          nodeId: spec.nodeId,
+          archetype: spec.archetype,
+          historicalCommandId: editId,
+        };
+        executableWithoutUpstreamWave = applyCommandToState(
+          cloneState(unprojectedPreWaveState),
+          testCmd,
+          this.config,
+        ).ok;
+        histCommandToAppend = testCmd;
+        const nodeName =
+          this.presentState.nodes[spec.nodeId]?.name ?? spec.nodeId;
+        summary = `T${targetTurn} Queue ${arch.name} @ ${nodeName}`;
+        break;
+      }
+
+      case 'cancel_production': {
+        const testCmd: TurnCommand = {
+          type: 'cancel_production',
+          nodeId: spec.nodeId,
+          jobId: spec.jobId,
+        };
+        executableWithoutUpstreamWave = applyCommandToState(
+          cloneState(unprojectedPreWaveState),
+          testCmd,
+          this.config,
+        ).ok;
+        histCommandToAppend = testCmd;
+        const nodeName =
+          this.presentState.nodes[spec.nodeId]?.name ?? spec.nodeId;
+        summary = `T${targetTurn} Cancel Build @ ${nodeName}`;
+        break;
+      }
+
+      case 'dispatch_fleet': {
+        const testCmd: TurnCommand = {
+          type: 'dispatch_fleet',
+          fromNodeId: spec.fromNodeId,
+          toNodeId: spec.toNodeId,
+          unitIds: [...spec.unitIds],
+        };
+        executableWithoutUpstreamWave = applyCommandToState(
+          cloneState(unprojectedPreWaveState),
+          testCmd,
+          this.config,
+        ).ok;
+        histCommandToAppend = testCmd;
+        const fromName =
+          this.presentState.nodes[spec.fromNodeId]?.name ?? spec.fromNodeId;
+        const toName =
+          this.presentState.nodes[spec.toNodeId]?.name ?? spec.toNodeId;
+        summary = `T${targetTurn} Dispatch ${spec.unitIds.length} ship(s) ${fromName} -> ${toName}`;
+        break;
+      }
+
+      case 'cancel_dispatch': {
+        const idx = this.findMatchingDispatchCommandIndex(
+          targetRecord,
+          spec.fromNodeId,
+          spec.toNodeId,
+          spec.commandIndex,
+        );
+        if (idx === -1) {
+          return {
+            ok: false,
+            error: 'ORDER_NOT_FOUND',
+            message: `No matching dispatch order found on Turn ${targetTurn}.`,
+          };
+        }
+        targetRecord.commands.splice(idx, 1);
+        executableWithoutUpstreamWave = true;
+        const fromName =
+          this.presentState.nodes[spec.fromNodeId]?.name ?? spec.fromNodeId;
+        summary = `T${targetTurn} Cancel Dispatch from ${fromName}`;
+        break;
+      }
+
+      case 'deploy_anchor': {
+        const testCmd: TurnCommand = {
+          type: 'deploy_anchor',
+          nodeId: spec.nodeId,
+          alloyCost: costCheck.historicalAlloyCost,
+          chronoCost: 0,
+        };
+        executableWithoutUpstreamWave = applyCommandToState(
+          cloneState(unprojectedPreWaveState),
+          testCmd,
+          this.config,
+        ).ok;
+        histCommandToAppend = testCmd;
+        const nodeName =
+          this.presentState.nodes[spec.nodeId]?.name ?? spec.nodeId;
+        summary = `T${targetTurn} Deploy Anchor @ ${nodeName}`;
+        break;
+      }
+    }
+
+    if (histCommandToAppend) {
+      targetRecord.commands.push(histCommandToAppend);
+    }
+
+    // Deduct Present Chrono-Charge immediately and record meta-cost on currentTurn.
+    const metaCostCmd: TurnCommand = {
+      type: 'temporal_edit_cost',
+      editId,
+      targetTurn,
+      chronoCost: costCheck.chronoCost,
+      description: summary,
+    };
+    this.presentState.chronoCharge -= costCheck.chronoCost;
+    this.turnRecords.get(currentTurn)!.commands.push(metaCostCmd);
+
+    const wave = this.registerWaveForHistoricalEdit(
+      targetTurn,
+      summary,
+      executableWithoutUpstreamWave,
+    );
+
+    return {
+      ok: true,
+      chronoCost: costCheck.chronoCost,
+      wave: this.toPublicTimeWaveRecord(wave, currentTurn),
+      turnState: this.getTurnPlanningState(targetTurn),
+      presentState: cloneState(this.presentState),
+    };
+  }
+
+  /**
+   * Prices a 0-Hop Vertical Chronoport (`originNode === targetNode`) from Present to `targetTurn`.
+   */
+  public calculateTemporalJumpCost(
+    targetTurn: number,
+    unitIds: readonly string[],
+    targetNodeId: string,
+  ): ActionResult<InterventionCostBreakdown> {
+    return this.calculateInterventionCost(targetTurn, unitIds, targetNodeId, {
+      enforceZeroHopOrigin: true,
+    });
+  }
+
+  /**
+   * Prepares a backward fleet jump (`T-0 -> T-k`) enforcing Strict 0-Hop Chronoporting
+   * (`originNode === targetNode`, allowing friendly Homeworld arrival) + Jump Arrival Recovery
+   * (`movedThisTurn = true` on `T-k`).
+   */
+  public prepareTemporalJump(
+    request: TemporalJumpRequest,
+  ): ActionResult<PreparedIntervention> {
+    return this.prepareIntervention(request, {
+      allowFriendlyReinforce: true,
+      enforceZeroHopOrigin: true,
+      applyArrivalRecovery: true,
+    });
+  }
+
+  /**
+   * Launches a physical backward fleet jump (`T-0 -> T-k`) under finite-speed Time Wave
+   * and Strict 0-Hop Chronoport + Jump Arrival Recovery rules:
+   * - Units may only chronoport to the exact node they occupy in the Present (`Δspace = 0`).
+   * - Jumped units and Chrono-Charge are removed from `presentState` (`T-0`) immediately!
+   * - Arriving units spend `targetTurn` in Jump Arrival Recovery (`movedThisTurn = true`),
+   *   defending or fighting at `targetNodeId` on `targetTurn` and becoming mobile on `targetTurn + 1`.
+   */
+  public launchTemporalJump(
+    request: TemporalJumpRequest,
+  ): ActionResult<{
+    intervention: TemporalInterventionRecord;
+    wave: TimeWaveRecord;
+    turnState: StrategicState;
+    presentState: StrategicState;
+  }> {
+    const prep = this.prepareIntervention(request, {
+      allowFriendlyReinforce: true,
+      enforceZeroHopOrigin: true,
+      applyArrivalRecovery: true,
+    });
+    if (!prep.ok) {
+      return prep;
+    }
+
+    const currentTurn = this.presentState.turn;
+    const interventionRecord: TemporalInterventionRecord = {
+      id: prep.interventionId,
+      kind: prep.kind ?? 'strike',
+      executedAtTurn: currentTurn,
+      targetTurn: prep.targetTurn,
+      targetNodeId: prep.targetNodeId,
+      turnsBack: prep.turnsBack,
+      totalMass: prep.totalMass,
+      chronoCost: prep.chronoCost,
+      consumedUnitIds: [...prep.consumedUnitIds],
+      injectedUnits: cloneUnits(prep.injectedUnits),
+      ...(request.tacticalOutcome
+        ? {
+            tacticalOutcome: cloneTacticalOutcomeOverride(
+              request.tacticalOutcome,
+            ),
+          }
+        : {}),
+    };
+
+    const departureCmd: TurnCommand = {
+      type: 'temporal_departure',
+      interventionId: prep.interventionId,
+      targetTurn: prep.targetTurn,
+      targetNodeId: prep.targetNodeId,
+      chronoCost: prep.chronoCost,
+      consumedUnitIds: [...prep.consumedUnitIds],
+    };
+
+    const depRes = applyCommandToState(
+      this.presentState,
+      departureCmd,
+      this.config,
+    );
+    if (!depRes.ok) {
+      return depRes;
+    }
+
+    this.turnRecords
+      .get(prep.targetTurn)!
+      .interventions.push(cloneIntervention(interventionRecord));
+    this.turnRecords.get(currentTurn)!.commands.push(departureCmd);
+    this.nextInterventionSeq += 1;
+
+    const verb =
+      interventionRecord.kind === 'reinforce' ? 'Reinforce' : 'Strike';
+    const summary = `T${prep.targetTurn} ${verb} ${prep.targetNodeName} (${prep.injectedUnits.length}u from T${currentTurn})`;
+    const wave = this.registerWaveForHistoricalEdit(
+      prep.targetTurn,
+      summary,
+      true,
+    );
+
+    return {
+      ok: true,
+      intervention: cloneIntervention(interventionRecord),
+      wave: this.toPublicTimeWaveRecord(wave, currentTurn),
+      turnState: this.getTurnPlanningState(prep.targetTurn),
+      presentState: cloneState(this.presentState),
+    };
+  }
+
+  /**
+   * Slings anachronistic jumpers (`projectedFromTurn !== undefined`) stationed idle at a
+   * controlled past Chrono Relay back to the Present immediately for Chrono-Charge.
+   */
+  public recallUnitsToPresent(
+    sourceTurn: number,
+    relayNodeId: string,
+    unitIds: readonly string[],
+  ): ActionResult<{
+    chronoCost: number;
+    recalledUnits: UnitInstance[];
+    wave: TimeWaveRecord;
+    presentState: StrategicState;
+  }> {
+    const guard = this.guardTemporalAction();
+    if (guard && !guard.ok) return guard;
+
+    const currentTurn = this.presentState.turn;
+    if (
+      !Number.isInteger(sourceTurn) ||
+      sourceTurn < 1 ||
+      sourceTurn >= currentTurn
+    ) {
+      return {
+        ok: false,
+        error: 'INVALID_TARGET_TURN',
+        message: `Source turn ${sourceTurn} must be in [1, ${currentTurn - 1}].`,
+      };
+    }
+
+    if (!this.isTurnMutable(sourceTurn)) {
+      return {
+        ok: false,
+        error: this.isTurnCrystallized(sourceTurn)
+          ? 'CRYSTALLIZED_TURN'
+          : 'PAST_EVENT_HORIZON',
+        message: `Turn ${sourceTurn} is outside your mutable Temporal Reach.`,
+      };
+    }
+
+    if (unitIds.length === 0 || new Set(unitIds).size !== unitIds.length) {
+      return {
+        ok: false,
+        error: 'INVALID_UNIT_SELECTION',
+        message: 'Select unique anachronistic units at the Chrono Relay to recall.',
+      };
+    }
+
+    const planningState = this.getTurnPlanningState(sourceTurn);
+    const relayNode = planningState.nodes[relayNodeId];
+    if (!relayNode) {
+      return {
+        ok: false,
+        error: 'NODE_NOT_FOUND',
+        message: `Node "${relayNodeId}" does not exist.`,
+      };
+    }
+    if (relayNode.owner !== 'player' || !relayNode.isChronoRelay) {
+      return {
+        ok: false,
+        error: 'NOT_CHRONO_RELAY',
+        message: `${relayNode.name} must be a player-controlled Chrono Relay on Turn ${sourceTurn} to recall units.`,
+      };
+    }
+
+    const recalling: UnitInstance[] = [];
+    let totalMass = 0;
+    for (const uid of unitIds) {
+      const unit = relayNode.fleet.find(
+        (u) => u.id === uid && u.owner === 'player',
+      );
+      if (!unit) {
+        return {
+          ok: false,
+          error: 'INVALID_UNIT_SELECTION',
+          message: `Unit "${uid}" is not stationed at ${relayNode.name} on Turn ${sourceTurn}.`,
+        };
+      }
+      if (unit.projectedFromTurn === undefined) {
+        return {
+          ok: false,
+          error: 'NOT_ANACHRONISTIC_UNIT',
+          message: `Unit "${uid}" is native to this era and cannot forward-recall (only backward-jumped future units can recall).`,
+        };
+      }
+      if (unit.movedThisTurn) {
+        return {
+          ok: false,
+          error: 'UNIT_ALREADY_MOVED',
+          message: `Unit "${uid}" already moved on Turn ${sourceTurn} and cannot recall.`,
+        };
+      }
+      if (unit.unmoored) {
+        return {
+          ok: false,
+          error: 'UNIT_UNMOORED',
+          message: `Unit "${uid}" is Chronally Unmoored; hold 1 idle turn at ${relayNode.name} before recalling.`,
+        };
+      }
+      recalling.push(cloneUnit(unit));
+      totalMass += unit.mass;
+    }
+
+    const turnsForward = currentTurn - sourceTurn;
+    const rate = this.config.recallChronoPerMassPerTurn ?? 1;
+    const chronoCost = Math.max(1, Math.ceil(totalMass * turnsForward * rate));
+    if (this.presentState.chronoCharge < chronoCost) {
+      return {
+        ok: false,
+        error: 'INSUFFICIENT_CHRONO_CHARGE',
+        message: `Need ${chronoCost} Chrono-Charge to recall fleet forward ${turnsForward} turns, have ${this.presentState.chronoCharge}.`,
+      };
+    }
+
+    const recallId = `recall_${this.nextHistoricalEditSeq}`;
+    this.nextHistoricalEditSeq += 1;
+
+    const preparedArrivalUnits = recalling.map((u) => {
+      const cleaned = cloneUnit(u);
+      delete cleaned.chronalDriftTurns;
+      cleaned.movedThisTurn = true;
+      recomputeUnitEffectivePower(cleaned, this.config);
+      return cleaned;
+    });
+
+    const arrivalCmd: TurnCommand = {
+      type: 'temporal_recall_arrival',
+      recallId,
+      sourceTurn,
+      fallbackNodeId: relayNodeId,
+      chronoCost,
+      recalledUnits: preparedArrivalUnits,
+    };
+
+    const arrivalRes = applyCommandToState(
+      this.presentState,
+      arrivalCmd,
+      this.config,
+    );
+    if (!arrivalRes.ok) {
+      return arrivalRes;
+    }
+
+    const sourceRecord = this.turnRecords.get(sourceTurn)!;
+    const unprojectedOk = applyCommandToState(
+      this.simulateTurnPreBattle(sourceRecord),
+      {
+        type: 'temporal_recall_departure',
+        recallId,
+        nodeId: relayNodeId,
+        unitIds: [...unitIds],
+      },
+      this.config,
+    ).ok;
+
+    sourceRecord.commands.push({
+      type: 'temporal_recall_departure',
+      recallId,
+      nodeId: relayNodeId,
+      unitIds: [...unitIds],
+    });
+    this.turnRecords.get(currentTurn)!.commands.push(arrivalCmd);
+
+    const summary = `T${sourceTurn} Recall ${recalling.length} ship(s) from ${relayNode.name} -> Present`;
+    const wave = this.registerWaveForHistoricalEdit(
+      sourceTurn,
+      summary,
+      unprojectedOk,
+    );
+
+    return {
+      ok: true,
+      chronoCost,
+      recalledUnits: cloneUnits(preparedArrivalUnits),
+      wave: this.toPublicTimeWaveRecord(wave, currentTurn),
+      presentState: cloneState(this.presentState),
+    };
+  }
+
+  private findMatchingDispatchCommandIndex(
+    record: TurnRecord,
+    fromNodeId: string,
+    toNodeId?: string,
+    commandIndex?: number,
+  ): number {
+    if (commandIndex !== undefined) {
+      const cmd = record.commands[commandIndex];
+      if (
+        cmd &&
+        cmd.type === 'dispatch_fleet' &&
+        cmd.fromNodeId === fromNodeId &&
+        (toNodeId === undefined || cmd.toNodeId === toNodeId)
+      ) {
+        return commandIndex;
+      }
+      return -1;
+    }
+    for (let i = record.commands.length - 1; i >= 0; i -= 1) {
+      const cmd = record.commands[i];
+      if (
+        cmd &&
+        cmd.type === 'dispatch_fleet' &&
+        cmd.fromNodeId === fromNodeId &&
+        (toNodeId === undefined || cmd.toNodeId === toNodeId)
+      ) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private toPublicTimeWaveRecord(
+    wave: InternalTimeWave,
+    presentTurn: number,
+  ): TimeWaveRecord {
+    const netCatchup = Math.max(1, wave.speedTurnsPerRound - 1);
+    const gap = Math.max(0, presentTurn - wave.currentCrestTurn);
+    const etaTurns = Math.max(1, Math.ceil(gap / netCatchup));
+    return cloneTimeWaveRecord({
+      id: wave.id,
+      sourceTurn: wave.sourceTurn,
+      createdAtPresentTurn: wave.createdAtPresentTurn,
+      currentCrestTurn: wave.currentCrestTurn,
+      speedTurnsPerRound: wave.speedTurnsPerRound,
+      etaTurns,
+      summary: wave.summaries.join(' · '),
+    });
+  }
+
+  private registerWaveForHistoricalEdit(
+    targetTurn: number,
+    summary: string,
+    executableWithoutUpstreamWave: boolean,
+  ): InternalTimeWave {
+    const exactExisting = this.activeWaves.find(
+      (w) => w.currentCrestTurn === targetTurn,
+    );
+    if (exactExisting) {
+      exactExisting.summaries.push(summary);
+      return exactExisting;
+    }
+
+    const upstreamWaves = this.activeWaves
+      .filter((w) => w.currentCrestTurn < targetTurn)
+      .sort((a, b) => a.currentCrestTurn - b.currentCrestTurn);
+
+    if (upstreamWaves.length > 0 && !executableWithoutUpstreamWave) {
+      const carrier = upstreamWaves[0]!;
+      carrier.summaries.push(summary);
+      return carrier;
+    }
+
+    const wave: InternalTimeWave = {
+      id: `wave_${this.nextWaveSeq}`,
+      sourceTurn: targetTurn,
+      createdAtPresentTurn: this.presentState.turn,
+      currentCrestTurn: targetTurn,
+      speedTurnsPerRound: this.getWaveSpeedTurnsPerRound(),
+      summaries: [summary],
+    };
+    this.nextWaveSeq += 1;
+    this.activeWaves.push(wave);
+    return wave;
   }
 
   /**
@@ -2368,6 +3958,19 @@ export class StrategicTimelineEngine {
         message: 'Resolve pending cascade battles before ending the turn.',
       };
     }
+
+    if (this.activeWaveStepSession?.activeTask?.pendingWaveBattle) {
+      return {
+        ok: true,
+        status: 'awaiting_battle',
+        battle: clonePendingTurnBattle(
+          this.activeWaveStepSession.activeTask.pendingWaveBattle,
+        ),
+        state: cloneState(this.presentState),
+      };
+    }
+
+    this.lastWaveImpactRipple = null;
 
     if (this.activeTurnResolution) {
       if (this.activeTurnResolution.currentPendingBattle) {
@@ -2430,6 +4033,10 @@ export class StrategicTimelineEngine {
   public resolvePendingTurnBattle(
     tacticalOutcome?: TacticalOutcomeOverride,
   ): ActionResult<TurnResolutionStepResult> {
+    if (this.activeWaveStepSession) {
+      return this.resolvePendingWaveTurnBattle(tacticalOutcome);
+    }
+
     const resolution = this.activeTurnResolution;
     if (!resolution || !resolution.currentPendingBattle) {
       return {
@@ -2544,11 +4151,7 @@ export class StrategicTimelineEngine {
     return step.state;
   }
 
-  private commitCompletedTurnResolution(): {
-    status: 'completed';
-    battles: BattleRecord[];
-    state: StrategicState;
-  } {
+  private commitCompletedTurnResolution(): TurnResolutionStepResult {
     const resolution = this.activeTurnResolution!;
     const completedRecord = this.turnRecords.get(resolution.completedTurn);
     if (!completedRecord) {
@@ -2566,6 +4169,16 @@ export class StrategicTimelineEngine {
       ];
     }
 
+    const defeatMode = this.config.homeworldDefeatMode ?? 'wave_grace';
+    if (
+      resolution.simState.matchStatus === 'player_defeat' &&
+      defeatMode === 'wave_grace' &&
+      this.activeWaves.length > 0
+    ) {
+      resolution.simState.matchStatus = 'ongoing';
+      resolution.simState.contestedCollapse = true;
+    }
+
     this.presentState = resolution.simState;
     this.activeTurnResolution = null;
 
@@ -2580,16 +4193,415 @@ export class StrategicTimelineEngine {
       crystallized: false,
     });
 
-    for (const [turnNumber, record] of this.turnRecords.entries()) {
-      if (newPresentTurn - turnNumber > this.config.eventHorizonTurns) {
-        record.crystallized = true;
-      }
+    const presentBattles = completedRecord.battles.map(cloneBattleRecord);
+
+    if (
+      this.activeWaves.length > 0 &&
+      this.presentState.matchStatus === 'ongoing'
+    ) {
+      const orderedWaves = [...this.activeWaves].sort(
+        (a, b) => b.currentCrestTurn - a.currentCrestTurn,
+      );
+      this.activeWaveStepSession = {
+        presentTurnBattles: presentBattles,
+        pendingWaves: orderedWaves,
+        activeTask: null,
+      };
+      return this.stepWaveAdvancementSession();
     }
+
+    this.crystallizeExpiredTurns();
 
     return {
       status: 'completed',
-      battles: completedRecord.battles.map(cloneBattleRecord),
+      battles: presentBattles,
       state: cloneState(this.presentState),
+    };
+  }
+
+  private crystallizeExpiredTurns(): void {
+    const maxHorizon = this.getMaxCrystallizationHorizon();
+    const presentTurn = this.presentState.turn;
+    for (const [turnNumber, record] of this.turnRecords.entries()) {
+      if (presentTurn - turnNumber > maxHorizon) {
+        record.crystallized = true;
+      }
+    }
+  }
+
+  private buildNextWaveRoundTask(wave: InternalTimeWave): WaveRoundTask {
+    const presentTurn = this.presentState.turn;
+    const startTurn = wave.currentCrestTurn;
+    const targetCrestTurn = Math.min(
+      presentTurn,
+      startTurn + wave.speedTurnsPerRound,
+    );
+
+    const beforeRecords = new Map<number, TurnRecord>();
+    const candidateRecords = new Map<number, TurnRecord>();
+    for (let t = startTurn; t <= presentTurn; t += 1) {
+      const rec = this.turnRecords.get(t);
+      if (rec) {
+        beforeRecords.set(t, cloneTurnRecord(rec));
+        candidateRecords.set(t, cloneTurnRecord(rec));
+      }
+    }
+
+    const simState = cloneState(
+      candidateRecords.get(startTurn)!.startSnapshot,
+    );
+
+    return {
+      wave,
+      startTurn,
+      targetCrestTurn,
+      simTurn: startTurn,
+      simState,
+      beforeRecords,
+      candidateRecords,
+      turnResolution: null,
+      pendingWaveBattle: null,
+      disruptionsByTurn: new Map<number, CausalDisruption[]>(),
+      paradoxOrphans: [],
+      missingRecallUnitKeys: new Set<string>(),
+      foughtTacticallyKeys: new Set<string>(),
+    };
+  }
+
+  private stepWaveAdvancementSession(): TurnResolutionStepResult {
+    const session = this.activeWaveStepSession!;
+    const presentTurn = this.presentState.turn;
+
+    while (session.activeTask || session.pendingWaves.length > 0) {
+      if (!session.activeTask) {
+        const nextWave = session.pendingWaves.shift()!;
+        session.activeTask = this.buildNextWaveRoundTask(nextWave);
+      }
+
+      const task = session.activeTask;
+
+      while (task.simTurn < task.targetCrestTurn) {
+        const t = task.simTurn;
+        const rec = task.candidateRecords.get(t)!;
+
+        if (!task.turnResolution) {
+          if (t > task.startTurn) {
+            rec.startSnapshot = cloneState(task.simState);
+          }
+          applyReinforceInterventionsForTurn(task.simState, rec.interventions);
+          const adapted = applyDownstreamCommandsForTurn(
+            task.simState,
+            rec.commands,
+            t,
+            this.config,
+            task.missingRecallUnitKeys,
+          );
+          if (adapted.disruptions.length > 0) {
+            task.disruptionsByTurn.set(t, adapted.disruptions);
+          }
+          task.paradoxOrphans.push(...adapted.orphans);
+
+          planRivalTurn(task.simState, this.config);
+          const pendingIntercepts = extractHeadOnIntercepts(task.simState);
+
+          task.turnResolution = {
+            completedTurn: t,
+            simState: task.simState,
+            interventionsForTurn: rec.interventions,
+            battleOverridesForTurn: rec.battleOverrides ?? [],
+            newBattleOverrides: [],
+            pendingIntercepts,
+            activeInterceptSpec: null,
+            nodeIndex: 0,
+            nodeGroupsPrepared: false,
+            remainingGroups: [],
+            currentPendingBattle: null,
+            battles: [],
+          };
+        }
+
+        const previousBattles = task.beforeRecords.get(t)?.battles ?? [];
+        let pausedCascade: PendingCascadeBattle | null = null;
+        stepTurnResolution(task.turnResolution, this.config, {
+          interactive: true,
+          previousBattlesForTurn: previousBattles,
+          onPauseCascadeBattle: (pending) => {
+            pausedCascade = pending;
+          },
+        });
+
+        if (pausedCascade) {
+          const paused: PendingCascadeBattle = pausedCascade;
+          const waveBattle: PendingTurnBattle = {
+            ...clonePendingTurnBattle(paused),
+            isWaveBattle: true,
+            waveId: task.wave.id,
+            waveReason: paused.reason,
+            ...(paused.previousWinner !== undefined
+              ? { previousWinner: paused.previousWinner }
+              : {}),
+          };
+          task.pendingWaveBattle = waveBattle;
+          return {
+            status: 'awaiting_battle',
+            battle: clonePendingTurnBattle(waveBattle),
+            state: cloneState(this.presentState),
+          };
+        }
+
+        rec.battles = task.turnResolution.battles.map(cloneBattleRecord);
+        if (task.turnResolution.newBattleOverrides.length > 0) {
+          const existing = rec.battleOverrides ?? [];
+          rec.battleOverrides = [
+            ...existing,
+            ...task.turnResolution.newBattleOverrides.map(
+              cloneBattleOverrideRecord,
+            ),
+          ];
+        }
+
+        task.turnResolution = null;
+        task.simTurn += 1;
+      }
+
+      // Commit completed wave step `[task.startTurn .. task.targetCrestTurn]`.
+      for (let t = task.startTurn; t < task.targetCrestTurn; t += 1) {
+        const updatedRec = task.candidateRecords.get(t);
+        if (updatedRec) {
+          this.turnRecords.set(t, updatedRec);
+        }
+      }
+
+      if (task.targetCrestTurn < presentTurn) {
+        const crestRec = this.turnRecords.get(task.targetCrestTurn);
+        if (crestRec) {
+          crestRec.startSnapshot = cloneState(task.simState);
+        }
+        task.wave.currentCrestTurn = task.targetCrestTurn;
+      } else {
+        // Wave Impact at Present!
+        const beforePresent = cloneState(this.presentState);
+        const presentRec = this.turnRecords.get(presentTurn)!;
+        presentRec.startSnapshot = cloneState(task.simState);
+        applyReinforceInterventionsForTurn(
+          task.simState,
+          presentRec.interventions,
+        );
+        const presentAdapted = applyDownstreamCommandsForTurn(
+          task.simState,
+          presentRec.commands,
+          presentTurn,
+          this.config,
+          task.missingRecallUnitKeys,
+        );
+        if (presentAdapted.disruptions.length > 0) {
+          task.disruptionsByTurn.set(presentTurn, presentAdapted.disruptions);
+        }
+        task.paradoxOrphans.push(...presentAdapted.orphans);
+
+        this.presentState = cloneState(task.simState);
+        this.lastWaveImpactRipple = this.buildWaveImpactRipple(
+          beforePresent,
+          this.presentState,
+          task,
+        );
+        this.activeWaves = this.activeWaves.filter(
+          (w) => w.id !== task.wave.id,
+        );
+      }
+
+      session.activeTask = null;
+    }
+
+    // Merge any waves that landed on the exact same crest turn.
+    const mergedByCrest = new Map<number, InternalTimeWave>();
+    for (const w of this.activeWaves) {
+      const existing = mergedByCrest.get(w.currentCrestTurn);
+      if (existing) {
+        existing.sourceTurn = Math.min(existing.sourceTurn, w.sourceTurn);
+        existing.summaries.push(...w.summaries);
+      } else {
+        mergedByCrest.set(w.currentCrestTurn, w);
+      }
+    }
+    this.activeWaves = [...mergedByCrest.values()];
+
+    // Re-evaluate Present matchStatus & Contested Collapse after all wave steps this round.
+    const rawStatus = evaluateMatchStatus(this.presentState, this.config);
+    const defeatMode = this.config.homeworldDefeatMode ?? 'wave_grace';
+    if (rawStatus === 'ongoing') {
+      if (this.presentState.contestedCollapse !== undefined) {
+        delete this.presentState.contestedCollapse;
+      }
+      this.presentState.matchStatus = 'ongoing';
+    } else if (rawStatus === 'player_victory') {
+      if (this.presentState.contestedCollapse !== undefined) {
+        delete this.presentState.contestedCollapse;
+      }
+      this.presentState.matchStatus = 'player_victory';
+    } else if (defeatMode === 'wave_grace' && this.activeWaves.length > 0) {
+      this.presentState.matchStatus = 'ongoing';
+      this.presentState.contestedCollapse = true;
+    } else {
+      if (this.presentState.contestedCollapse !== undefined) {
+        delete this.presentState.contestedCollapse;
+      }
+      this.presentState.matchStatus = 'player_defeat';
+    }
+
+    const latestPresentRec = this.turnRecords.get(presentTurn);
+    if (latestPresentRec && latestPresentRec.commands.length === 0) {
+      latestPresentRec.startSnapshot = cloneState(this.presentState);
+    }
+
+    this.crystallizeExpiredTurns();
+    const presentBattles = session.presentTurnBattles;
+    this.activeWaveStepSession = null;
+
+    return {
+      status: 'completed',
+      battles: presentBattles,
+      state: cloneState(this.presentState),
+    };
+  }
+
+  private resolvePendingWaveTurnBattle(
+    tacticalOutcome?: TacticalOutcomeOverride,
+  ): ActionResult<TurnResolutionStepResult> {
+    const session = this.activeWaveStepSession;
+    const task = session?.activeTask;
+    const pending = task?.pendingWaveBattle;
+    const resolution = task?.turnResolution;
+
+    if (!session || !task || !pending || !resolution) {
+      return {
+        ok: false,
+        error: 'NO_PENDING_BATTLE',
+        message: 'There is no pending Time Wave battle awaiting resolution.',
+      };
+    }
+
+    const activeIntercept = resolution.activeInterceptSpec;
+    const node = activeIntercept
+      ? undefined
+      : resolution.simState.nodes[pending.nodeId];
+    if (!activeIntercept && !node) {
+      throw new Error(`Missing node "${pending.nodeId}" during Time Wave battle.`);
+    }
+
+    const battleInput: BattleInput = {
+      turn: pending.turn,
+      nodeId: pending.nodeId,
+      ...(pending.isIntercept !== undefined
+        ? { isIntercept: pending.isIntercept }
+        : {}),
+      ...(pending.interceptEdge !== undefined
+        ? {
+            interceptEdge: [
+              pending.interceptEdge[0],
+              pending.interceptEdge[1],
+            ] as [string, string],
+          }
+        : {}),
+      attackerOwner: pending.attackerOwner,
+      attackerUnits: pending.attackerUnits,
+      injectedUnits: pending.injectedUnits,
+      defenderOwner: pending.defenderOwner,
+      defenderTier: pending.defenderTier,
+      defenderStaticPower: pending.defenderStaticPower,
+      defenderUnits: pending.defenderUnits,
+    };
+
+    if (tacticalOutcome) {
+      task.foughtTacticallyKeys.add(
+        `${pending.turn}|${pending.nodeId}|${pending.attackerOwner}`,
+      );
+      resolution.newBattleOverrides.push({
+        nodeId: pending.nodeId,
+        attackerOwner: pending.attackerOwner,
+        ...(pending.isIntercept !== undefined
+          ? { isIntercept: pending.isIntercept }
+          : {}),
+        ...(pending.interceptEdge !== undefined
+          ? {
+              interceptEdge: [
+                pending.interceptEdge[0],
+                pending.interceptEdge[1],
+              ] as [string, string],
+            }
+          : {}),
+        tacticalOutcome: cloneTacticalOutcomeOverride(tacticalOutcome),
+      });
+    }
+
+    const battleRecord = tacticalOutcome
+      ? resolveBattleWithTacticalOutcome(battleInput, tacticalOutcome)
+      : resolveBattleStub(battleInput);
+
+    resolution.battles.push(battleRecord);
+    if (activeIntercept) {
+      applyInterceptOutcomeToState(
+        resolution.simState,
+        activeIntercept,
+        battleRecord,
+      );
+      resolution.activeInterceptSpec = null;
+    } else if (node) {
+      applyBattleRecordToNode(node, battleRecord);
+    }
+    resolution.currentPendingBattle = null;
+    task.pendingWaveBattle = null;
+
+    return {
+      ok: true,
+      ...this.stepWaveAdvancementSession(),
+    };
+  }
+
+  private buildWaveImpactRipple(
+    beforePresent: StrategicState,
+    afterPresent: StrategicState,
+    task: WaveRoundTask,
+  ): TimelineRippleSummary {
+    const base = computeTimelineRipple(
+      beforePresent,
+      afterPresent,
+      task.wave.sourceTurn,
+      beforePresent.nodeOrder[0] ?? 'hegemony_home',
+    );
+    const turnTraces: TurnRippleTrace[] = [];
+    for (let t = task.startTurn; t <= afterPresent.turn; t += 1) {
+      const disrupted = task.disruptionsByTurn.get(t) ?? [];
+      if (disrupted.length > 0) {
+        turnTraces.push({
+          turn: t,
+          battleChanges: [],
+          ownershipChanges: [],
+          disruptedCommands: disrupted.map((d) => ({ ...d })),
+        });
+      }
+    }
+
+    const paradoxEvents: GrandfatherParadoxEvent[] = [];
+    const seen = new Set<string>();
+    for (const orphan of task.paradoxOrphans) {
+      const injectedId = `${orphan.consumedUnitId}@${orphan.interventionId}`;
+      if (seen.has(injectedId)) continue;
+      seen.add(injectedId);
+      const surviving = findUnitInState(afterPresent, injectedId);
+      paradoxEvents.push({
+        consumedUnitId: orphan.consumedUnitId,
+        injectedUnitId: injectedId,
+        archetype: surviving?.archetype ?? 'frigate',
+        survivedInPresent: surviving !== undefined,
+        reason: `Origin of ${orphan.consumedUnitId} was erased before Turn ${orphan.turn} departure; ${injectedId} is Chronally Unmoored (-35% power).`,
+      });
+    }
+
+    return {
+      ...base,
+      turnTraces,
+      paradoxEvents,
     };
   }
 
@@ -2597,6 +4609,7 @@ export class StrategicTimelineEngine {
     targetTurn: number,
     unitIds: readonly string[],
     targetNodeId?: string,
+    options?: { enforceZeroHopOrigin?: boolean },
   ): ActionResult<InterventionCostBreakdown> {
     const currentTurn = this.presentState.turn;
     if (
@@ -2612,12 +4625,13 @@ export class StrategicTimelineEngine {
     }
 
     const turnsBack = currentTurn - targetTurn;
+    const reach = this.getPlayerTemporalReach();
     const targetRecord = this.turnRecords.get(targetTurn);
-    if (turnsBack > this.config.eventHorizonTurns || !targetRecord) {
+    if (turnsBack > reach || !targetRecord) {
       return {
         ok: false,
         error: 'PAST_EVENT_HORIZON',
-        message: `Target turn ${targetTurn} is ${turnsBack} turns back, exceeding the ${this.config.eventHorizonTurns}-turn event horizon.`,
+        message: `Target turn ${targetTurn} is ${turnsBack} turns back, exceeding your ${reach}-turn event horizon.`,
       };
     }
 
@@ -2644,6 +4658,17 @@ export class StrategicTimelineEngine {
     const anchorDiscount = this.config.anchorLaunchDiscount ?? 0.75;
 
     for (const { unit, node } of selected) {
+      if (
+        options?.enforceZeroHopOrigin &&
+        targetNodeId !== undefined &&
+        node.id !== targetNodeId
+      ) {
+        return {
+          ok: false,
+          error: 'NOT_SAME_NODE_CHRONOPORT',
+          message: `0-Hop Chronoport rule: Unit "${unit.id}" is stationed at ${node.name} in the Present and can only chronoport to ${node.name} in the past.`,
+        };
+      }
       if (unit.movedThisTurn) {
         return {
           ok: false,
@@ -2702,6 +4727,7 @@ export class StrategicTimelineEngine {
 
   public getEligibleInterventionTargets(
     targetTurn: number,
+    options?: { includeFriendlyNodes?: boolean; zeroHopOnly?: boolean },
   ): EligibleInterventionTarget[] {
     if (!this.isTurnMutable(targetTurn)) {
       return [];
@@ -2711,18 +4737,48 @@ export class StrategicTimelineEngine {
       return [];
     }
 
-    const preBattleState = this.simulateTurnPreBattle(record);
+    const preBattleState = this.getTurnPlanningState(targetTurn);
     const battleNodeIds = new Set(record.battles.map((b) => b.nodeId));
     const pendingNodeIds = new Set(
       preBattleState.pendingAttacks.map((a) => a.targetNodeId),
     );
+    const includeFriendly = Boolean(options?.includeFriendlyNodes);
+    const zeroHopOnly = Boolean(options?.zeroHopOnly);
 
     const targets: EligibleInterventionTarget[] = [];
     for (const nodeId of preBattleState.nodeOrder) {
       const node = preBattleState.nodes[nodeId];
-      if (!node || node.owner === 'player' || node.isHomeworld) {
+      if (!node) {
         continue;
       }
+      if (zeroHopOnly) {
+        if (node.isHomeworld && node.owner !== 'player') {
+          continue;
+        }
+      } else if (node.isHomeworld) {
+        continue;
+      }
+
+      const presentNode = this.presentState.nodes[nodeId];
+      const hasSameNodePresentUnits = Boolean(
+        presentNode &&
+          presentNode.owner === 'player' &&
+          presentNode.fleet.some(
+            (u) => u.owner === 'player' && !u.movedThisTurn && !u.unmoored,
+          ),
+      );
+
+      if (zeroHopOnly) {
+        if (node.owner !== 'player' && !hasSameNodePresentUnits) {
+          continue;
+        }
+        if (node.owner === 'player' && !includeFriendly && !hasSameNodePresentUnits) {
+          continue;
+        }
+      } else if (node.owner === 'player' && !includeFriendly) {
+        continue;
+      }
+
       const scarCount = record.interventions.filter(
         (i) => i.targetNodeId === node.id,
       ).length;
@@ -2732,6 +4788,8 @@ export class StrategicTimelineEngine {
         defenseTier: node.defenseTier,
         hasHistoricalBattle:
           battleNodeIds.has(node.id) || pendingNodeIds.has(node.id),
+        ...(node.owner === 'player' ? { isFriendlyReinforce: true } : {}),
+        ...(zeroHopOnly ? { hasSameNodePresentUnits } : {}),
         scarCount,
       });
     }
@@ -2740,8 +4798,13 @@ export class StrategicTimelineEngine {
 
   public prepareIntervention(
     request: TemporalInterventionRequest,
+    options?: {
+      allowFriendlyReinforce?: boolean;
+      enforceZeroHopOrigin?: boolean;
+      applyArrivalRecovery?: boolean;
+    },
   ): ActionResult<PreparedIntervention> {
-    const guard = this.guardPlayerCommand();
+    const guard = this.guardTemporalAction();
     if (guard && !guard.ok) return guard;
 
     const currentTurn = this.presentState.turn;
@@ -2758,6 +4821,7 @@ export class StrategicTimelineEngine {
       request.targetTurn,
       request.unitIds,
       request.targetNodeId,
+      { enforceZeroHopOrigin: options?.enforceZeroHopOrigin },
     );
     if (!costCheck.ok) {
       return costCheck;
@@ -2788,7 +4852,7 @@ export class StrategicTimelineEngine {
       };
     }
 
-    const preBattleState = this.simulateTurnPreBattle(targetRecord);
+    const preBattleState = this.getTurnPlanningState(request.targetTurn);
     const targetNode = preBattleState.nodes[request.targetNodeId];
     if (!targetNode) {
       return {
@@ -2797,14 +4861,21 @@ export class StrategicTimelineEngine {
         message: `Target node "${request.targetNodeId}" does not exist.`,
       };
     }
-    if (targetNode.isHomeworld) {
+    const isFriendlyReinforce = targetNode.owner === 'player';
+    const allowOwnHomeworldZeroHop =
+      targetNode.isHomeworld &&
+      isFriendlyReinforce &&
+      Boolean(options?.allowFriendlyReinforce) &&
+      Boolean(options?.enforceZeroHopOrigin);
+
+    if (targetNode.isHomeworld && !allowOwnHomeworldZeroHop) {
       return {
         ok: false,
         error: 'HOMEWORLD_ANCHORED',
         message: `Homeworld "${targetNode.name}" is anchored to the Present and immune to past-turn injections.`,
       };
     }
-    if (targetNode.owner === 'player') {
+    if (isFriendlyReinforce && !options?.allowFriendlyReinforce) {
       return {
         ok: false,
         error: 'NODE_ALREADY_PLAYER_OWNED',
@@ -2821,7 +4892,11 @@ export class StrategicTimelineEngine {
       .flatMap((attack) => cloneUnits(attack.units));
 
     const priorInjectedAttackers = targetRecord.interventions
-      .filter((intervention) => intervention.targetNodeId === targetNode.id)
+      .filter(
+        (intervention) =>
+          intervention.targetNodeId === targetNode.id &&
+          intervention.kind !== 'reinforce',
+      )
       .flatMap((intervention) => cloneUnits(intervention.injectedUnits));
 
     const originalAttackers = [
@@ -2829,6 +4904,7 @@ export class StrategicTimelineEngine {
       ...priorInjectedAttackers,
     ];
 
+    const arrivalMoved = Boolean(options?.applyArrivalRecovery);
     const interventionId = `intervention_${this.nextInterventionSeq}`;
     const injectedUnits: UnitInstance[] = selectedUnits.map(({ unit }) => ({
       id: `${unit.id}@${interventionId}`,
@@ -2837,7 +4913,7 @@ export class StrategicTimelineEngine {
       power: unit.power,
       mass: unit.mass,
       createdTurn: request.targetTurn,
-      movedThisTurn: false,
+      movedThisTurn: arrivalMoved,
       unmoored: false,
       ...(unit.isBorrowed ? { isBorrowed: true } : {}),
       ...(unit.borrowedDebtId !== undefined
@@ -2853,6 +4929,7 @@ export class StrategicTimelineEngine {
     return {
       ok: true,
       interventionId,
+      kind: isFriendlyReinforce ? 'reinforce' : 'strike',
       executedAtTurn: currentTurn,
       targetTurn: request.targetTurn,
       targetNodeId: targetNode.id,
@@ -2960,6 +5037,7 @@ export class StrategicTimelineEngine {
       pendingCascadeBattle: null,
       disruptionsByTurn: new Map<number, CausalDisruption[]>(),
       paradoxOrphans: [],
+      missingRecallUnitKeys: new Set<string>(),
       foughtTacticallyKeys,
     };
   }
@@ -2989,22 +5067,20 @@ export class StrategicTimelineEngine {
       if (!cascade.turnResolution) {
         if (t > targetTurn) {
           rec.startSnapshot = cloneState(cascade.simState);
-          const adapted = applyDownstreamCommandsForTurn(
-            cascade.simState,
-            rec.commands,
-            t,
-            this.config,
-          );
-          rec.commands = adapted.keptCommands;
-          if (adapted.disruptions.length > 0) {
-            cascade.disruptionsByTurn.set(t, adapted.disruptions);
-          }
-          cascade.paradoxOrphans.push(...adapted.orphans);
-        } else {
-          for (const cmd of rec.commands) {
-            applyCommandToState(cascade.simState, cmd, this.config);
-          }
         }
+        applyReinforceInterventionsForTurn(cascade.simState, rec.interventions);
+        const adapted = applyDownstreamCommandsForTurn(
+          cascade.simState,
+          rec.commands,
+          t,
+          this.config,
+          cascade.missingRecallUnitKeys,
+        );
+        rec.commands = adapted.keptCommands;
+        if (adapted.disruptions.length > 0) {
+          cascade.disruptionsByTurn.set(t, adapted.disruptions);
+        }
+        cascade.paradoxOrphans.push(...adapted.orphans);
 
         planRivalTurn(cascade.simState, this.config);
         const pendingIntercepts = extractHeadOnIntercepts(cascade.simState);
@@ -3066,11 +5142,16 @@ export class StrategicTimelineEngine {
     // Apply present-turn startSnapshot & adapt all present-turn commands (including temporal_departure).
     const presentRec = cascade.candidateRecords.get(currentTurn)!;
     presentRec.startSnapshot = cloneState(cascade.simState);
+    applyReinforceInterventionsForTurn(
+      cascade.simState,
+      presentRec.interventions,
+    );
     const presentAdapted = applyDownstreamCommandsForTurn(
       cascade.simState,
       presentRec.commands,
       currentTurn,
       this.config,
+      cascade.missingRecallUnitKeys,
     );
     presentRec.commands = presentAdapted.keptCommands;
     if (presentAdapted.disruptions.length > 0) {
@@ -3095,14 +5176,29 @@ export class StrategicTimelineEngine {
     };
   }
 
+  public previewTemporalJumpRipple(
+    request: TemporalJumpRequest,
+  ): ActionResult<InterventionRipplePreview> {
+    return this.previewInterventionRipple(request, {
+      allowFriendlyReinforce: true,
+      enforceZeroHopOrigin: true,
+      applyArrivalRecovery: true,
+    });
+  }
+
   /**
    * Read-only forecast of what an intervention will change across `[targetTurn .. presentTurn]`,
    * surfacing unfavorable downstream shifts, disrupted commands, and Grandfather Paradox risks.
    */
   public previewInterventionRipple(
     request: TemporalInterventionRequest,
+    options?: {
+      allowFriendlyReinforce?: boolean;
+      enforceZeroHopOrigin?: boolean;
+      applyArrivalRecovery?: boolean;
+    },
   ): ActionResult<InterventionRipplePreview> {
-    const prep = this.prepareIntervention(request);
+    const prep = this.prepareIntervention(request, options);
     if (!prep.ok) {
       return prep;
     }
@@ -3377,9 +5473,13 @@ export class StrategicTimelineEngine {
 
   private simulateTurnPreBattle(record: TurnRecord): StrategicState {
     const simState = cloneState(record.startSnapshot);
-    for (const cmd of record.commands) {
-      applyCommandToState(simState, cmd, this.config);
-    }
+    applyReinforceInterventionsForTurn(simState, record.interventions);
+    applyDownstreamCommandsForTurn(
+      simState,
+      record.commands,
+      record.turn,
+      this.config,
+    );
     return simState;
   }
 
