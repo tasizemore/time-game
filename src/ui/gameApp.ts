@@ -1,3 +1,4 @@
+import { DEFAULT_STRUCTURES } from '../../data/strategicConfig';
 import { createStrategicInputController } from '../input/strategicInput';
 import {
   createTacticalInputController,
@@ -14,15 +15,23 @@ import {
   buildTacticalBattleRecord,
   buildTacticalOutcomeOverride,
   createStrategicGame,
+  getCoexistingTwinUnitIds,
   type EligibleInterventionTarget,
+  type FactionProfileConfig,
   type MajorFactionId,
+  type NodeIntelRecord,
   type PendingCascadeBattle,
   type PendingTurnBattle,
   type PreparedIntervention,
+  type ProductionJob,
+  type StrategicConfig,
   type StrategicNodeState,
   type StrategicState,
   type StrategicTimelineEngine,
+  type StructureDefinitionConfig,
+  type StructureTypeId,
   type TimelineRippleSummary,
+  type TurnIntelSnapshot,
   type UnitArchetypeId,
   type UnitInstance,
   type WaveNodeImpactPreview,
@@ -110,21 +119,78 @@ function formatArchetypeShort(archetype: UnitArchetypeId): string {
   }
 }
 
+function formatProductionJobLabel(
+  job: ProductionJob,
+  config: StrategicConfig,
+): string {
+  if (job.kind === 'structure' && job.structureId) {
+    return config.structureDefinitions?.[job.structureId]?.name ?? job.structureId;
+  }
+  return job.archetype ? formatArchetypeShort(job.archetype) : 'Unknown';
+}
+
+const STRUCTURE_DISPLAY_ORDER: readonly StructureTypeId[] = [
+  'metal_extractor',
+  'crystal_refinery',
+  'orbital_defense',
+  'time_gate',
+  'chronoscope',
+  'chronium_spire',
+];
+
+function getStructureDefs(
+  config: StrategicConfig,
+): Record<StructureTypeId, StructureDefinitionConfig> {
+  return config.structureDefinitions ?? DEFAULT_STRUCTURES;
+}
+
+function hasActiveTimeGate(node: StrategicNodeState): boolean {
+  return node.structures.includes('time_gate') || node.isChronoRelay;
+}
+
+function formatStructureList(
+  structures: readonly StructureTypeId[],
+  config: StrategicConfig,
+): string {
+  if (structures.length === 0) return 'None';
+  const defs = getStructureDefs(config);
+  const counts = new Map<StructureTypeId, number>();
+  for (const s of structures) {
+    counts.set(s, (counts.get(s) ?? 0) + 1);
+  }
+  const parts: string[] = [];
+  for (const [id, count] of counts) {
+    const name = defs[id]?.name ?? id;
+    parts.push(count > 1 ? `${name} ×${count}` : name);
+  }
+  return parts.join(', ');
+}
+
 function formatSigned(n: number): string {
   return n > 0 ? `+${n}` : String(n);
 }
 
-function sumIncome(state: StrategicState): { alloy: number; chrono: number } {
-  let alloy = 0;
-  let chrono = 0;
+function sumIncome(
+  state: StrategicState,
+  config: StrategicConfig,
+): { metal: number; crystal: number; chronium: number } {
+  const defs = getStructureDefs(config);
+  let metal = 0;
+  let crystal = 0;
+  let chronium = config.baseChroniumIncome ?? 0;
   for (const nodeId of state.nodeOrder) {
     const node = state.nodes[nodeId];
     if (node && node.owner === 'player') {
-      alloy += node.alloyIncome;
-      chrono += node.chronoIncome;
+      metal += node.metalIncome;
+      crystal += node.crystalIncome;
+      const spireBonus = node.structures.reduce(
+        (sum, sId) => sum + (defs[sId]?.chroniumIncomeBonus ?? 0),
+        0,
+      );
+      chronium += node.chronoIncome + spireBonus;
     }
   }
-  return { alloy, chrono };
+  return { metal, crystal, chronium };
 }
 
 function formatUnitStatusTags(unit: UnitInstance, driftPerStackPct = 10): string {
@@ -133,7 +199,9 @@ function formatUnitStatusTags(unit: UnitInstance, driftPerStackPct = 10): string
     parts.push(`from T${unit.projectedFromTurn}`);
   }
   if ((unit.chronalDriftTurns ?? 0) > 0) {
-    parts.push(`DRIFT -${(unit.chronalDriftTurns ?? 0) * driftPerStackPct}%`);
+    parts.push(
+      `Time Sickness -${(unit.chronalDriftTurns ?? 0) * driftPerStackPct}%`,
+    );
   }
   if (unit.isBorrowed) {
     parts.push('BORROWED');
@@ -145,6 +213,57 @@ function formatUnitStatusTags(unit: UnitInstance, driftPerStackPct = 10): string
     parts.push('UNMOORED -35%');
   }
   return parts.length > 0 ? ` [${parts.join(' · ')}]` : '';
+}
+
+function createUnitRowElement(options: {
+  unit: UnitInstance;
+  driftPct: number;
+  isTwin: boolean;
+  isHeld?: boolean;
+  checkbox?: {
+    checked: boolean;
+    disabled: boolean;
+    onChange: (checked: boolean) => void;
+    datasetUnitId?: string;
+  };
+}): HTMLLabelElement {
+  const { unit, driftPct, isTwin, isHeld, checkbox } = options;
+  const row = document.createElement('label');
+  row.className = 'unit-row';
+
+  if (checkbox) {
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    if (checkbox.datasetUnitId) {
+      cb.dataset.unitId = checkbox.datasetUnitId;
+    }
+    cb.disabled = checkbox.disabled;
+    cb.checked = checkbox.checked;
+    cb.addEventListener('change', () => checkbox.onChange(cb.checked));
+    row.appendChild(cb);
+  }
+
+  const hpPct = Math.round((unit.hpRatio ?? 1) * 100);
+  const heldTag = isHeld ? ' [HELD]' : '';
+  const span = document.createElement('span');
+  span.textContent = `${formatArchetypeShort(unit.archetype)} (${unit.id}) — Pwr ${unit.power}, M${unit.mass}, ${hpPct}% HP${formatUnitStatusTags(unit, driftPct)}${heldTag}`;
+  row.appendChild(span);
+
+  if (hpPct < 100) {
+    const dmgBadge = document.createElement('span');
+    dmgBadge.className = 'dmg-badge';
+    dmgBadge.textContent = 'DMG';
+    row.appendChild(dmgBadge);
+  }
+
+  if (isTwin) {
+    const twinBadge = document.createElement('span');
+    twinBadge.className = 'twin-badge';
+    twinBadge.textContent = 'TWIN';
+    row.appendChild(twinBadge);
+  }
+
+  return row;
 }
 
 export function mountGameApp(seed?: number): {
@@ -164,11 +283,13 @@ export function mountGameApp(seed?: number): {
 
   // Strategic HUD
   const hudEra = requireElement<HTMLElement>('hud-era');
-  const hudAlloy = requireElement<HTMLElement>('hud-alloy');
-  const hudChrono = requireElement<HTMLElement>('hud-chrono');
+  const hudMetal = requireElement<HTMLElement>('hud-metal');
+  const hudCrystal = requireElement<HTMLElement>('hud-crystal');
+  const hudChronium = requireElement<HTMLElement>('hud-chronium');
   const selectFaction = requireElement<HTMLSelectElement>('select-faction');
   const btnReturnPresent = requireElement<HTMLButtonElement>('btn-return-present');
   const btnEndTurn = requireElement<HTMLButtonElement>('btn-end-turn');
+  const btnForceEndTurn = requireElement<HTMLButtonElement>('btn-force-end-turn');
   const btnNewMatch = requireElement<HTMLButtonElement>('btn-new-match');
 
   // Vanguard Debt Ledger & Active Time Waves HUD
@@ -244,10 +365,16 @@ export function mountGameApp(seed?: number): {
   // UI state
   let mode: AppMode = 'strategic';
   let viewedTurn = engine.getCurrentTurn();
+  let lastSeenPresentTurn = engine.getCurrentTurn();
   let selectedNodeId: string | null = 'hegemony_home';
   let hoveredNodeId: string | null = null;
   let dispatchSelection = new Set<string>();
   let interventionUnitSelection = new Set<string>();
+  const skippedNodeIds = new Set<string>();
+  const heldUnitIds = new Set<string>();
+  let transferMetalAmount = 20;
+  let transferCrystalAmount = 0;
+  let selectedForwardTargetTurn: number | null = null;
   let lastActionFeedback: string | null = null;
   let lastRipple: TimelineRippleSummary | null = null;
   let rippleDetailsExpanded = false;
@@ -270,16 +397,107 @@ export function mountGameApp(seed?: number): {
     return 'past_crystallized';
   }
 
+  function syncPerTurnPromptState(presentTurn: number): void {
+    if (presentTurn !== lastSeenPresentTurn) {
+      skippedNodeIds.clear();
+      heldUnitIds.clear();
+      lastSeenPresentTurn = presentTurn;
+    }
+  }
+
+  function canNodeBuildAnything(
+    node: StrategicNodeState,
+    presentState: StrategicState,
+    config: StrategicConfig,
+    profile: FactionProfileConfig | null | undefined,
+  ): boolean {
+    if (node.productionQueue.length >= config.maxProductionQueuePerNode) {
+      return false;
+    }
+    const buildable: UnitArchetypeId[] =
+      profile?.buildableArchetypes ?? ['frigate', 'cruiser', 'dreadnought'];
+    for (const archId of buildable) {
+      const arch = config.unitArchetypes[archId];
+      const metalCost = arch.metalCost ?? arch.alloyCost;
+      const crystalCost = arch.crystalCost ?? 0;
+      if (
+        presentState.metal >= metalCost &&
+        presentState.crystal >= crystalCost
+      ) {
+        return true;
+      }
+    }
+    const defs = getStructureDefs(config);
+    for (const sId of STRUCTURE_DISPLAY_ORDER) {
+      const def = defs[sId];
+      if (!def) continue;
+      if (def.requiresTimeGate && !hasActiveTimeGate(node)) continue;
+      const builtCount = node.structures.filter((s) => s === def.id).length;
+      const queuedCount = node.productionQueue.filter(
+        (j) => j.kind === 'structure' && j.structureId === def.id,
+      ).length;
+      if (builtCount + queuedCount >= def.maxPerNode) continue;
+      if (
+        presentState.metal >= def.metalCost &&
+        presentState.crystal >= def.crystalCost
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findNextTurnPrompt(presentState: StrategicState): {
+    nextIdleSystem: StrategicNodeState | null;
+    nextReadyFleetNode: StrategicNodeState | null;
+  } {
+    const config = engine.getConfig();
+    const profile = engine.getFactionProfile();
+    let nextIdleSystem: StrategicNodeState | null = null;
+    for (const nodeId of presentState.nodeOrder) {
+      const node = presentState.nodes[nodeId];
+      if (!node || node.owner !== 'player') continue;
+      if (
+        node.productionQueue.length === 0 &&
+        node.paradoxStunTurns === 0 &&
+        !skippedNodeIds.has(node.id) &&
+        canNodeBuildAnything(node, presentState, config, profile)
+      ) {
+        nextIdleSystem = node;
+        break;
+      }
+    }
+
+    let nextReadyFleetNode: StrategicNodeState | null = null;
+    if (!nextIdleSystem) {
+      for (const nodeId of presentState.nodeOrder) {
+        const node = presentState.nodes[nodeId];
+        if (!node || node.owner !== 'player') continue;
+        const hasReady = node.fleet.some(
+          (u) =>
+            u.owner === 'player' &&
+            !u.movedThisTurn &&
+            !heldUnitIds.has(u.id),
+        );
+        if (hasReady) {
+          nextReadyFleetNode = node;
+          break;
+        }
+      }
+    }
+
+    return { nextIdleSystem, nextReadyFleetNode };
+  }
+
+  function getDisplayedPlayerView(): {
+    state: StrategicState;
+    intel: TurnIntelSnapshot;
+  } {
+    return engine.getPlayerTurnView(viewedTurn);
+  }
+
   function getDisplayedStrategicState(): StrategicState {
-    const viewMode = getViewMode();
-    if (viewMode === 'present') {
-      return engine.getPresentState();
-    }
-    if (viewMode === 'past_mutable') {
-      return engine.getTurnPlanningState(viewedTurn);
-    }
-    const rec = engine.getTurnRecord(viewedTurn);
-    return rec ? rec.startSnapshot : engine.getPresentState();
+    return getDisplayedPlayerView().state;
   }
 
   function computeEstimatedWaveEta(targetTurn: number): number {
@@ -292,6 +510,7 @@ export function mountGameApp(seed?: number): {
     nodeId: string;
     nodeName: string;
     isAnchored: boolean;
+    hasTimeGate: boolean;
     units: UnitInstance[];
   }> {
     const present = engine.getPresentState();
@@ -299,6 +518,7 @@ export function mountGameApp(seed?: number): {
       nodeId: string;
       nodeName: string;
       isAnchored: boolean;
+      hasTimeGate: boolean;
       units: UnitInstance[];
     }> = [];
     for (const nodeId of present.nodeOrder) {
@@ -310,6 +530,7 @@ export function mountGameApp(seed?: number): {
           nodeId: node.id,
           nodeName: node.name,
           isAnchored: node.isAnchored,
+          hasTimeGate: hasActiveTimeGate(node),
           units,
         });
       }
@@ -373,7 +594,7 @@ export function mountGameApp(seed?: number): {
       ripple.paradoxEvents.length > 0
         ? ` | ${ripple.paradoxEvents.length} Paradox(es)`
         : '';
-    return `Time Wave Impact (T${ripple.targetTurn} → T${ripple.presentTurn}): ${flipSummary} | Alloy ${formatSigned(ripple.alloyDelta)} | Chrono ${formatSigned(ripple.chronoDelta)}${paradoxTag}`;
+    return `Time Wave Impact (T${ripple.targetTurn} → T${ripple.presentTurn}): ${flipSummary} | Metal ${formatSigned(ripple.alloyDelta)} | Chronium ${formatSigned(ripple.chronoDelta)}${paradoxTag}`;
   }
 
   function setLatestRipple(ripple: TimelineRippleSummary | null): void {
@@ -422,7 +643,7 @@ export function mountGameApp(seed?: number): {
 
     const econ = ripple.economyBreakdown;
     lines.push(
-      `Economy Δ — Alloy: ${formatSigned(econ.netAlloyDelta)}A | Chrono: ${formatSigned(econ.netChronoDelta)}C`,
+      `Economy Δ — Metal: ${formatSigned(econ.netAlloyDelta)}M | Chronium: ${formatSigned(econ.netChronoDelta)}`,
     );
 
     for (const text of lines) {
@@ -433,7 +654,7 @@ export function mountGameApp(seed?: number): {
   }
 
   function renderStrategicMapOnly(): void {
-    const displayed = getDisplayedStrategicState();
+    const { state: displayed, intel } = getDisplayedPlayerView();
     const viewMode = getViewMode();
     const eligibleTargets: EligibleInterventionTarget[] =
       viewMode === 'past_mutable'
@@ -472,6 +693,7 @@ export function mountGameApp(seed?: number): {
         engine.isTurnUnderWaveProjection(viewedTurn),
       contestedCollapse: engine.isInContestedCollapse(),
       waveImpactsByNode,
+      intelByNode: intel,
     });
   }
 
@@ -625,8 +847,10 @@ export function mountGameApp(seed?: number): {
 
   function renderTopHud(): void {
     const present = engine.getPresentState();
+    syncPerTurnPromptState(present.turn);
+    const config = engine.getConfig();
     const displayed = getDisplayedStrategicState();
-    const income = sumIncome(present);
+    const income = sumIncome(present, config);
     const viewMode = getViewMode();
     const pendingTurnBattle = engine.getPendingTurnBattle();
     const pendingCascadeBattle = engine.getPendingCascadeBattle();
@@ -634,6 +858,8 @@ export function mountGameApp(seed?: number): {
     const matchOngoing = present.matchStatus === 'ongoing';
     const collapse = engine.isInContestedCollapse();
     const pf = present.playerFaction;
+    const reach = engine.getPlayerTemporalReach();
+    const maxCap = engine.getMaxCrystallizationHorizon();
     selectFaction.value = pf;
 
     if (viewMode === 'present') {
@@ -642,7 +868,22 @@ export function mountGameApp(seed?: number): {
         : `PRESENT — TURN ${present.turn}`;
       hudEra.dataset.mode = 'present';
       btnReturnPresent.hidden = true;
-      btnEndTurn.disabled = !matchOngoing || anyPendingBattle !== null;
+      const canAdvance = matchOngoing && anyPendingBattle === null;
+      btnEndTurn.disabled = !canAdvance;
+      btnForceEndTurn.disabled = !canAdvance;
+
+      if (canAdvance) {
+        const { nextIdleSystem, nextReadyFleetNode } = findNextTurnPrompt(present);
+        if (nextIdleSystem) {
+          btnEndTurn.textContent = `NEXT IDLE SYSTEM (${nextIdleSystem.name})`;
+        } else if (nextReadyFleetNode) {
+          btnEndTurn.textContent = `NEXT READY FLEET (${nextReadyFleetNode.name})`;
+        } else {
+          btnEndTurn.textContent = `END TURN (T${present.turn})`;
+        }
+      } else {
+        btnEndTurn.textContent = `END TURN (T${present.turn})`;
+      }
     } else if (viewMode === 'past_mutable') {
       const turnsBack = present.turn - viewedTurn;
       const projTag = engine.isTurnUnderWaveProjection(viewedTurn)
@@ -652,25 +893,31 @@ export function mountGameApp(seed?: number): {
       hudEra.dataset.mode = 'past_mutable';
       btnReturnPresent.hidden = false;
       btnEndTurn.disabled = true;
+      btnEndTurn.textContent = `END TURN (T${present.turn})`;
+      btnForceEndTurn.disabled = true;
     } else {
       hudEra.textContent = `CRYSTALLIZED: TURN ${viewedTurn} (LOCKED)`;
       hudEra.dataset.mode = 'past_crystallized';
       btnReturnPresent.hidden = false;
       btnEndTurn.disabled = true;
+      btnEndTurn.textContent = `END TURN (T${present.turn})`;
+      btnForceEndTurn.disabled = true;
     }
 
     if (viewMode === 'past_mutable') {
-      hudAlloy.textContent = `T${viewedTurn} Local Alloy: ${displayed.alloy} (Present: ${present.alloy}A)`;
+      hudMetal.textContent = `T${viewedTurn} Metal: ${displayed.metal} (Present: ${present.metal} +${income.metal})`;
+      hudCrystal.textContent = `T${viewedTurn} Crystal: ${displayed.crystal} (Present: ${present.crystal} +${income.crystal})`;
     } else {
-      hudAlloy.textContent = `Alloy: ${present.alloy} (+${income.alloy}/t)`;
+      hudMetal.textContent = `Metal: ${present.metal} (+${income.metal})`;
+      hudCrystal.textContent = `Crystal: ${present.crystal} (+${income.crystal})`;
     }
 
     const coreSuffix = collapse ? ' · [CORE OFFLINE]' : '';
     if (present.chronoIncomePenaltyTurns > 0) {
-      const effectiveChrono = Math.floor(income.chrono * 0.5);
-      hudChrono.textContent = `Chrono-Charge: ${present.chronoCharge} (+${effectiveChrono}/t · -50% PARADOX ${present.chronoIncomePenaltyTurns}T)${coreSuffix}`;
+      const effectiveChrono = Math.floor(income.chronium * 0.5);
+      hudChronium.textContent = `Chronium: ${present.chronium} (+${effectiveChrono} Present · -50% PARADOX ${present.chronoIncomePenaltyTurns}T · Reach ${reach}T/${maxCap}T)${coreSuffix}`;
     } else {
-      hudChrono.textContent = `Chrono-Charge: ${present.chronoCharge} (+${income.chrono}/t)${coreSuffix}`;
+      hudChronium.textContent = `Chronium: ${present.chronium} (+${income.chronium} Present · Reach ${reach}T/${maxCap}T)${coreSuffix}`;
     }
 
     renderDebtLedger(present);
@@ -763,7 +1010,7 @@ export function mountGameApp(seed?: number): {
   }
 
   function renderNodeQuickStrip(): void {
-    const displayed = getDisplayedStrategicState();
+    const { state: displayed, intel } = getDisplayedPlayerView();
     const viewMode = getViewMode();
     const eligibleMap = new Map<string, EligibleInterventionTarget>();
     if (viewMode === 'past_mutable') {
@@ -783,20 +1030,33 @@ export function mountGameApp(seed?: number): {
       const node = displayed.nodes[nodeId];
       if (!node) continue;
 
+      const nodeIntel = intel[nodeId];
+      const isFogged =
+        nodeIntel?.visibility === 'fogged' || Boolean(node.maskedFleet);
+
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'node-chip';
       btn.dataset.nodeId = node.id;
       btn.dataset.owner = node.owner;
       btn.dataset.active = String(selectedNodeId === node.id);
-
-      const tags: string[] = [`T${node.defenseTier}`, `${node.fleet.length}u`];
-      if (node.productionQueue.length > 0) {
-        tags.push(`Q${node.productionQueue.length}`);
+      if (isFogged) {
+        btn.dataset.fogged = 'true';
       }
-      if (node.isChronoRelay) tags.push('RELAY');
-      if (node.isAnchored) tags.push('ANCHOR');
-      if (node.hasChronoscope) tags.push('SCOPE');
+
+      const tags: string[] = isFogged
+        ? [`T${node.defenseTier}`, `? (T${nodeIntel?.lastSeenTurn ?? 0})`]
+        : [`T${node.defenseTier}`, `${node.fleet.length}u`];
+      if (!isFogged) {
+        if (node.productionQueue.length > 0) {
+          tags.push(`Q${node.productionQueue.length}`);
+        }
+        if (hasActiveTimeGate(node)) tags.push('GATE');
+        if (node.isAnchored) tags.push('ANCHOR');
+        if (node.structures.includes('chronoscope') || node.hasChronoscope) {
+          tags.push('SCOPE');
+        }
+      }
       if (flippedSet.has(node.id)) {
         btn.dataset.flipped = 'true';
         tags.push('FLIPPED');
@@ -918,14 +1178,515 @@ export function mountGameApp(seed?: number): {
     }
   }
 
+  function renderFoggedNodeSummary(
+    node: StrategicNodeState,
+    nodeIntel: NodeIntelRecord | undefined,
+    pf: MajorFactionId,
+  ): void {
+    const lastOwner = nodeIntel?.lastKnownOwner ?? node.owner;
+    const lastTier = nodeIntel?.lastKnownDefenseTier ?? node.defenseTier;
+    const lastSeen = nodeIntel?.lastSeenTurn ?? 0;
+    const lastStructures = nodeIntel?.lastKnownStructures ?? node.structures;
+    const config = engine.getConfig();
+
+    const box = document.createElement('div');
+    box.className = 'callout callout-locked';
+
+    const title = document.createElement('strong');
+    title.textContent = 'Fog of War — Out of Sensor Range';
+    box.appendChild(title);
+
+    const lines = [
+      `Last Known Owner: ${formatOwner(lastOwner, pf)}`,
+      `Last Known Defense: Tier ${lastTier} (${lastTier} Turret${lastTier === 1 ? '' : 's'})`,
+      `Last Seen Turn: T${lastSeen}`,
+      `Fleet Intel: Masked by Fog of War`,
+    ];
+    if (lastStructures.length > 0) {
+      lines.push(
+        `Last Known Structures: ${formatStructureList(lastStructures, config)}`,
+      );
+    }
+
+    for (const text of lines) {
+      const p = document.createElement('div');
+      p.textContent = text;
+      box.appendChild(p);
+    }
+    inspectorContent.appendChild(box);
+  }
+
+  function renderProductionControls(options: {
+    node: StrategicNodeState;
+    displayedState: StrategicState;
+    presentState: StrategicState;
+    isPastMutable: boolean;
+    blocked: boolean;
+  }): void {
+    const { node, displayedState, presentState, isPastMutable, blocked } = options;
+    const config = engine.getConfig();
+    const profile = engine.getFactionProfile();
+    const defs = getStructureDefs(config);
+    const queueFull =
+      node.productionQueue.length >= config.maxProductionQueuePerNode;
+
+    // 1. FIFO Production Queue
+    const queueHeader = document.createElement('h3');
+    queueHeader.textContent = isPastMutable
+      ? `Turn ${viewedTurn} Production Queue (${node.productionQueue.length}/${config.maxProductionQueuePerNode})`
+      : `Production Queue (${node.productionQueue.length}/${config.maxProductionQueuePerNode})`;
+    inspectorContent.appendChild(queueHeader);
+
+    if (node.productionQueue.length > 0) {
+      const qList = document.createElement('div');
+      qList.className = 'unit-list';
+      node.productionQueue.forEach((job, idx) => {
+        const row = document.createElement('div');
+        row.className = 'unit-row';
+        row.style.justifyContent = 'space-between';
+        const label = document.createElement('span');
+        const status =
+          idx === 0
+            ? `${job.turnsRemaining}T left`
+            : `queued (${job.turnsRemaining}T)`;
+        label.textContent = `${formatProductionJobLabel(job, config)} — ${status}`;
+        row.appendChild(label);
+
+        const metalRefund = job.metalCostPaid ?? job.costPaid;
+        const crystalRefund = job.crystalCostPaid ?? 0;
+        const refundParts = [`+${metalRefund}M`];
+        if (crystalRefund > 0) {
+          refundParts.push(`+${crystalRefund}C`);
+        }
+
+        if (isPastMutable) {
+          const cancelCostRes = engine.calculateHistoricalCommandCost(
+            viewedTurn,
+            {
+              type: 'cancel_production',
+              nodeId: node.id,
+              jobId: job.id,
+            },
+          );
+          const cancelChronium = cancelCostRes.ok
+            ? cancelCostRes.chronoCost
+            : 0;
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'btn-small';
+          cancelBtn.disabled =
+            blocked ||
+            !cancelCostRes.ok ||
+            presentState.chronium < cancelChronium;
+          cancelBtn.textContent = `Cancel (100% Refund: ${refundParts.join(' / ')} @ T${viewedTurn} · -${cancelChronium} Chronium)`;
+          cancelBtn.addEventListener('click', () => {
+            const res = engine.issueHistoricalCommand(viewedTurn, {
+              type: 'cancel_production',
+              nodeId: node.id,
+              jobId: job.id,
+            });
+            lastActionFeedback = res.ok
+              ? `Cancelled ${formatProductionJobLabel(job, config)} on Turn ${viewedTurn} (${refundParts.join(' / ')} T${viewedTurn}, -${res.chronoCost} Chronium).`
+              : res.message;
+            renderStrategicUi();
+          });
+          row.appendChild(cancelBtn);
+        } else {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'btn-small';
+          cancelBtn.disabled = blocked;
+          cancelBtn.textContent = `Cancel (100% Refund: ${refundParts.join(' / ')})`;
+          cancelBtn.addEventListener('click', () => {
+            const res = engine.cancelProduction(node.id, job.id);
+            lastActionFeedback = res.ok
+              ? `Cancelled ${formatProductionJobLabel(job, config)} (${refundParts.join(' / ')} refunded).`
+              : res.message;
+            renderStrategicUi();
+          });
+          row.appendChild(cancelBtn);
+        }
+        qList.appendChild(row);
+      });
+      inspectorContent.appendChild(qList);
+    }
+
+    // 2. Build Ships
+    const shipHeader = document.createElement('h3');
+    shipHeader.textContent = isPastMutable
+      ? `Build Ships @ T${viewedTurn} (Spends T${viewedTurn} Metal/Crystal + Present Chronium)`
+      : 'Build Ships';
+    inspectorContent.appendChild(shipHeader);
+
+    const shipRow = document.createElement('div');
+    shipRow.className = 'action-row';
+    const buildable: UnitArchetypeId[] =
+      profile?.buildableArchetypes ?? ['frigate', 'cruiser', 'dreadnought'];
+    const turnsBack = presentState.turn - viewedTurn;
+
+    for (const archetypeId of buildable) {
+      const arch = config.unitArchetypes[archetypeId];
+      const metalCost = arch.metalCost ?? arch.alloyCost;
+      const crystalCost = arch.crystalCost ?? 0;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+
+      if (isPastMutable) {
+        btn.dataset.producePast = archetypeId;
+        const costRes = engine.calculateHistoricalCommandCost(viewedTurn, {
+          type: 'produce_unit',
+          nodeId: node.id,
+          archetype: archetypeId,
+        });
+        const chroniumNeed = costRes.ok
+          ? costRes.chronoCost
+          : Math.max(
+              1,
+              Math.ceil(
+                arch.mass *
+                  turnsBack *
+                  (config.historicalProduceChronoPerMass ?? 2),
+              ),
+            );
+        btn.disabled =
+          blocked ||
+          !costRes.ok ||
+          presentState.chronium < chroniumNeed;
+        btn.textContent = `+ ${formatArchetypeShort(archetypeId)} (${metalCost}M / ${crystalCost}C / ${arch.buildTurns}T + ${chroniumNeed} Chronium)`;
+        btn.addEventListener('click', () => {
+          const res = engine.issueHistoricalCommand(viewedTurn, {
+            type: 'produce_unit',
+            nodeId: node.id,
+            archetype: archetypeId,
+          });
+          if (res.ok) {
+            const finishTurn = viewedTurn + arch.buildTurns;
+            lastActionFeedback = `Queued ${arch.name} at ${node.name} on Turn ${viewedTurn} (finishes T${finishTurn}; -${metalCost}M / -${crystalCost}C @ T${viewedTurn}, -${res.chronoCost} Chronium). Wave ETA ${res.wave.etaTurns}T.`;
+          } else {
+            lastActionFeedback = res.message;
+          }
+          renderStrategicUi();
+        });
+      } else {
+        btn.dataset.produce = archetypeId;
+        btn.disabled =
+          blocked ||
+          queueFull ||
+          displayedState.metal < metalCost ||
+          displayedState.crystal < crystalCost;
+        btn.textContent = `+ ${formatArchetypeShort(archetypeId)} (${metalCost}M / ${crystalCost}C / ${arch.buildTurns}T · M${arch.mass})`;
+        btn.addEventListener('click', () => {
+          const res = engine.produceUnit(node.id, archetypeId);
+          if (res.ok) {
+            lastActionFeedback = res.unit
+              ? `Built ${arch.name} (${res.unit.id}) at ${node.name}.`
+              : `Queued ${arch.name} at ${node.name} (${arch.buildTurns}T).`;
+          } else {
+            lastActionFeedback = res.message;
+          }
+          renderStrategicUi();
+        });
+      }
+      shipRow.appendChild(btn);
+    }
+    inspectorContent.appendChild(shipRow);
+
+    // 3. Build Structures
+    const structHeader = document.createElement('h3');
+    structHeader.textContent = isPastMutable
+      ? `Build Structures @ T${viewedTurn}`
+      : 'Build Structures';
+    inspectorContent.appendChild(structHeader);
+
+    const structRow = document.createElement('div');
+    structRow.className = 'action-row';
+    for (const sId of STRUCTURE_DISPLAY_ORDER) {
+      const def = defs[sId];
+      if (!def) continue;
+      const builtCount = node.structures.filter((s) => s === def.id).length;
+      const queuedCount = node.productionQueue.filter(
+        (j) => j.kind === 'structure' && j.structureId === def.id,
+      ).length;
+      const totalCount = builtCount + queuedCount;
+      const atMax = totalCount >= def.maxPerNode;
+      const missingGate = Boolean(def.requiresTimeGate && !hasActiveTimeGate(node));
+      const statusTag = atMax
+        ? ' [Max Built]'
+        : missingGate
+          ? ' [Requires Time Gate]'
+          : '';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+
+      if (isPastMutable) {
+        btn.dataset.producePastStructure = def.id;
+        const costRes = engine.calculateHistoricalCommandCost(viewedTurn, {
+          type: 'produce_structure',
+          nodeId: node.id,
+          structureId: def.id,
+        });
+        const approxMass = Math.max(
+          1,
+          Math.ceil((def.metalCost + def.crystalCost) / 30),
+        );
+        const chroniumNeed = costRes.ok
+          ? costRes.chronoCost
+          : Math.max(
+              1,
+              Math.ceil(
+                approxMass *
+                  turnsBack *
+                  (config.historicalProduceChronoPerMass ?? 2),
+              ),
+            );
+        btn.disabled =
+          blocked ||
+          !costRes.ok ||
+          presentState.chronium < chroniumNeed;
+        btn.textContent = `+ ${def.name} (${def.metalCost}M / ${def.crystalCost}C / ${def.buildTurns}T + ${chroniumNeed} Chronium) [${totalCount}/${def.maxPerNode}]${statusTag}`;
+        btn.addEventListener('click', () => {
+          const res = engine.issueHistoricalCommand(viewedTurn, {
+            type: 'produce_structure',
+            nodeId: node.id,
+            structureId: def.id,
+          });
+          if (res.ok) {
+            const finishTurn = viewedTurn + def.buildTurns;
+            lastActionFeedback = `Queued ${def.name} at ${node.name} on Turn ${viewedTurn} (finishes T${finishTurn}; -${def.metalCost}M / -${def.crystalCost}C @ T${viewedTurn}, -${res.chronoCost} Chronium). Wave ETA ${res.wave.etaTurns}T.`;
+          } else {
+            lastActionFeedback = res.message;
+          }
+          renderStrategicUi();
+        });
+      } else {
+        btn.dataset.produceStructure = def.id;
+        const insufficientRes =
+          displayedState.metal < def.metalCost ||
+          displayedState.crystal < def.crystalCost;
+        btn.disabled =
+          blocked || queueFull || atMax || missingGate || insufficientRes;
+        btn.textContent = `+ ${def.name} (${def.metalCost}M / ${def.crystalCost}C / ${def.buildTurns}T) [${totalCount}/${def.maxPerNode}]${statusTag}`;
+        btn.addEventListener('click', () => {
+          const res = engine.queueStructureProduction(node.id, def.id);
+          if (res.ok) {
+            lastActionFeedback = `Queued ${def.name} at ${node.name} (${def.buildTurns}T).`;
+          } else {
+            lastActionFeedback = res.message;
+          }
+          renderStrategicUi();
+        });
+      }
+      structRow.appendChild(btn);
+    }
+    inspectorContent.appendChild(structRow);
+  }
+
+  function renderBackwardTransferBox(
+    present: StrategicState,
+    temporalBlocked: boolean,
+  ): void {
+    transferMetalAmount = Math.max(
+      0,
+      Math.min(present.metal, Math.floor(transferMetalAmount)),
+    );
+    transferCrystalAmount = Math.max(
+      0,
+      Math.min(present.crystal, Math.floor(transferCrystalAmount)),
+    );
+
+    const box = document.createElement('section');
+    box.className = 'transfer-box';
+    box.setAttribute('aria-label', 'Backward Resource Transfer');
+
+    const title = document.createElement('h3');
+    title.textContent = `Backward Resource Transfer (Present → Turn ${viewedTurn})`;
+    box.appendChild(title);
+
+    // Metal controls
+    const metalRow = document.createElement('div');
+    metalRow.className = 'transfer-row';
+    const metalLabel = document.createElement('span');
+    metalLabel.textContent = `Metal (Avail ${present.metal}):`;
+    metalRow.appendChild(metalLabel);
+
+    const metalInput = document.createElement('input');
+    metalInput.type = 'number';
+    metalInput.id = 'input-transfer-metal';
+    metalInput.className = 'transfer-input';
+    metalInput.min = '0';
+    metalInput.max = String(present.metal);
+    metalInput.step = '5';
+    metalInput.value = String(transferMetalAmount);
+    metalInput.disabled = temporalBlocked;
+    metalInput.addEventListener('change', () => {
+      const val = Number.parseInt(metalInput.value, 10);
+      transferMetalAmount = Number.isFinite(val)
+        ? Math.max(0, Math.min(present.metal, val))
+        : 0;
+      renderInspector();
+    });
+    metalRow.appendChild(metalInput);
+
+    for (const delta of [-10, 10]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-small';
+      btn.disabled = temporalBlocked;
+      btn.textContent = delta > 0 ? `+${delta}` : String(delta);
+      btn.addEventListener('click', () => {
+        transferMetalAmount = Math.max(
+          0,
+          Math.min(present.metal, transferMetalAmount + delta),
+        );
+        renderInspector();
+      });
+      metalRow.appendChild(btn);
+    }
+    for (const preset of [0, 20, 40]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-small';
+      btn.disabled = temporalBlocked || (preset > 0 && present.metal < preset);
+      btn.textContent = `${preset}M`;
+      btn.addEventListener('click', () => {
+        transferMetalAmount = Math.min(present.metal, preset);
+        renderInspector();
+      });
+      metalRow.appendChild(btn);
+    }
+    box.appendChild(metalRow);
+
+    // Crystal controls
+    const crystalRow = document.createElement('div');
+    crystalRow.className = 'transfer-row';
+    const crystalLabel = document.createElement('span');
+    crystalLabel.textContent = `Crystal (Avail ${present.crystal}):`;
+    crystalRow.appendChild(crystalLabel);
+
+    const crystalInput = document.createElement('input');
+    crystalInput.type = 'number';
+    crystalInput.id = 'input-transfer-crystal';
+    crystalInput.className = 'transfer-input';
+    crystalInput.min = '0';
+    crystalInput.max = String(present.crystal);
+    crystalInput.step = '5';
+    crystalInput.value = String(transferCrystalAmount);
+    crystalInput.disabled = temporalBlocked;
+    crystalInput.addEventListener('change', () => {
+      const val = Number.parseInt(crystalInput.value, 10);
+      transferCrystalAmount = Number.isFinite(val)
+        ? Math.max(0, Math.min(present.crystal, val))
+        : 0;
+      renderInspector();
+    });
+    crystalRow.appendChild(crystalInput);
+
+    for (const delta of [-5, 5]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-small';
+      btn.disabled = temporalBlocked;
+      btn.textContent = delta > 0 ? `+${delta}` : String(delta);
+      btn.addEventListener('click', () => {
+        transferCrystalAmount = Math.max(
+          0,
+          Math.min(present.crystal, transferCrystalAmount + delta),
+        );
+        renderInspector();
+      });
+      crystalRow.appendChild(btn);
+    }
+    for (const preset of [0, 10, 20]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-small';
+      btn.disabled = temporalBlocked || (preset > 0 && present.crystal < preset);
+      btn.textContent = `${preset}C`;
+      btn.addEventListener('click', () => {
+        transferCrystalAmount = Math.min(present.crystal, preset);
+        renderInspector();
+      });
+      crystalRow.appendChild(btn);
+    }
+    box.appendChild(crystalRow);
+
+    const preview = document.createElement('div');
+    preview.className = 'cost-preview';
+    let canTransfer = false;
+
+    const costCheck = engine.calculateBackwardTransferCost(
+      viewedTurn,
+      transferMetalAmount,
+      transferCrystalAmount,
+    );
+    if (!costCheck.ok) {
+      preview.textContent = costCheck.message;
+    } else {
+      const taxPct = Math.round(costCheck.taxRate * 100);
+      const affordable =
+        present.metal >= costCheck.metalSent &&
+        present.crystal >= costCheck.crystalSent &&
+        present.chronium >= costCheck.chronoCost;
+      const scarTag =
+        costCheck.scarMultiplier > 1 ? ` [${costCheck.scarMultiplier}x Scar]` : '';
+      preview.textContent = `Present Cost: ${costCheck.metalSent}M / ${costCheck.crystalSent}C · Chronium Cost: ${costCheck.chronoCost}${scarTag} (Avail ${present.chronium}) | ${taxPct}% Transit Tax → +${costCheck.metalReceived}M / +${costCheck.crystalReceived}C arrive on T${viewedTurn}`;
+      if (!affordable) {
+        preview.classList.add('error-text');
+      } else {
+        canTransfer = !temporalBlocked;
+      }
+    }
+    box.appendChild(preview);
+
+    const xferBtn = document.createElement('button');
+    xferBtn.type = 'button';
+    xferBtn.id = 'btn-transfer-resources-backward';
+    xferBtn.className = 'btn-primary';
+    xferBtn.disabled = !canTransfer;
+    xferBtn.textContent = `Transfer to T${viewedTurn}`;
+    xferBtn.addEventListener('click', () => {
+      const res = engine.transferResourcesBackward({
+        targetTurn: viewedTurn,
+        metal: transferMetalAmount,
+        crystal: transferCrystalAmount,
+      });
+      if (res.ok) {
+        lastActionFeedback = `Transferred resources to Turn ${viewedTurn}: +${res.metalReceived}M / +${res.crystalReceived}C arrived (-${res.chronoCost} Chronium). Wave (${res.wave.id}) ETA ${res.wave.etaTurns}T.`;
+      } else {
+        lastActionFeedback = res.message;
+      }
+      renderStrategicUi();
+    });
+    box.appendChild(xferBtn);
+
+    inspectorContent.appendChild(box);
+  }
+
   function renderPresentInspector(
     node: StrategicNodeState,
     presentState: StrategicState,
+    nodeIntel: NodeIntelRecord | undefined,
   ): void {
     const config = engine.getConfig();
     const profile = engine.getFactionProfile();
     const pf = presentState.playerFaction;
+    const isFogged =
+      nodeIntel?.visibility === 'fogged' || Boolean(node.maskedFleet);
+
+    if (isFogged) {
+      renderFoggedNodeSummary(node, nodeIntel, pf);
+      return;
+    }
+
+    const defs = getStructureDefs(config);
     const staticPower = config.defenseTierPower[node.defenseTier];
+    const activeTurrets = node.activeTurrets ?? node.defenseTier;
+    const spireBonus = node.structures.reduce(
+      (sum, sId) => sum + (defs[sId]?.chroniumIncomeBonus ?? 0),
+      0,
+    );
+    const totalChroniumIncome = node.chronoIncome + spireBonus;
     const collapse = engine.isInContestedCollapse();
     const commandsBlocked =
       presentState.matchStatus !== 'ongoing' ||
@@ -936,12 +1697,16 @@ export function mountGameApp(seed?: number): {
     stats.className = 'inspector-meta';
     const tags: string[] = [];
     if (node.isHomeworld) tags.push('Homeworld');
-    if (node.isChronoRelay) tags.push('Chrono Relay');
+    if (hasActiveTimeGate(node)) tags.push('Time Gate');
     if (node.isAnchored) tags.push('Chronal Anchor (-25% Jump)');
-    if (node.hasChronoscope) tags.push('Deep-Time Chronoscope');
+    if (node.structures.includes('chronoscope') || node.hasChronoscope) {
+      tags.push('Deep-Time Chronoscope');
+    }
     if (node.paradoxStunTurns > 0) tags.push(`STUNNED ${node.paradoxStunTurns}T`);
     const tagStr = tags.length > 0 ? ` [${tags.join(' · ')}]` : '';
-    stats.textContent = `Owner: ${formatOwner(node.owner, pf)}${tagStr} | Defense Tier ${node.defenseTier} (Static Power ${staticPower}) | Income: +${node.alloyIncome}A / +${node.chronoIncome}C`;
+    const chroniumIncomeStr =
+      totalChroniumIncome > 0 ? ` / +${totalChroniumIncome} Chronium` : '';
+    stats.textContent = `Owner: ${formatOwner(node.owner, pf)}${tagStr} | Defense Tier ${node.defenseTier} (Turrets: ${activeTurrets}/${node.defenseTier} · Power ${staticPower}) | Income: +${node.metalIncome}M / +${node.crystalIncome}C${chroniumIncomeStr} | Structures: ${formatStructureList(node.structures, config)}`;
     inspectorContent.appendChild(stats);
 
     if (node.paradoxStunTurns > 0) {
@@ -951,43 +1716,12 @@ export function mountGameApp(seed?: number): {
       inspectorContent.appendChild(stunNote);
     }
 
-    if (node.isChronoRelay && node.owner === 'player') {
-      const relayNote = document.createElement('p');
-      relayNote.className = 'muted';
-      relayNote.textContent =
-        'Chrono Relay: Idle ships here clear Chronal Drift & Unmoored debuffs in 1 turn, and past jumpers here can Recall Forward.';
-      inspectorContent.appendChild(relayNote);
-
-      // Deep-Time Chronoscope upgrade
-      const reach = engine.getPlayerTemporalReach();
-      const maxCap = engine.getMaxCrystallizationHorizon();
-      const scopeAlloy = config.chronoscopeAlloyCost ?? 40;
-      const scopeChrono = config.chronoscopeChronoCost ?? 12;
-      const reachBonus = config.chronoscopeReachBonus ?? 4;
-
-      if (node.hasChronoscope) {
-        const scopeActive = document.createElement('p');
-        scopeActive.className = 'feedback-line';
-        scopeActive.textContent = `Deep-Time Chronoscope Active — Temporal Reach expanded (${reach}T / ${maxCap}T max).`;
-        inspectorContent.appendChild(scopeActive);
-      } else if (reach < maxCap) {
-        const scopeBtn = document.createElement('button');
-        scopeBtn.type = 'button';
-        scopeBtn.disabled =
-          commandsBlocked ||
-          collapse ||
-          presentState.alloy < scopeAlloy ||
-          presentState.chronoCharge < scopeChrono;
-        scopeBtn.textContent = `Build Deep-Time Chronoscope (${scopeAlloy}A · ${scopeChrono}C → +${reachBonus}T Horizon Reach)`;
-        scopeBtn.addEventListener('click', () => {
-          const res = engine.upgradeChronoscope(node.id);
-          lastActionFeedback = res.ok
-            ? `Built Deep-Time Chronoscope at ${node.name}! Temporal Reach expanded to ${res.newReach} turns.`
-            : res.message;
-          renderStrategicUi();
-        });
-        inspectorContent.appendChild(scopeBtn);
-      }
+    if (hasActiveTimeGate(node) && node.owner === 'player') {
+      const gateNote = document.createElement('p');
+      gateNote.className = 'muted';
+      gateNote.textContent =
+        'Time Gate Active: Unlocks backward/forward jumps, Chronoscope (+4T Reach), and Chronium Spire (+2 Chronium/t).';
+      inspectorContent.appendChild(gateNote);
     }
 
     // Stationed fleet list
@@ -996,6 +1730,7 @@ export function mountGameApp(seed?: number): {
     inspectorContent.appendChild(fleetHeader);
 
     const driftPct = Math.round((config.chronalDriftPenaltyPerTurn ?? 0.1) * 100);
+    const twinIds = getCoexistingTwinUnitIds(node.fleet);
     if (node.fleet.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'muted';
@@ -1005,35 +1740,116 @@ export function mountGameApp(seed?: number): {
       const list = document.createElement('div');
       list.className = 'unit-list';
       for (const unit of node.fleet) {
-        const row = document.createElement('label');
-        row.className = 'unit-row';
-        if (node.owner === 'player') {
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.disabled = unit.movedThisTurn || commandsBlocked;
-          cb.checked = dispatchSelection.has(unit.id);
-          cb.addEventListener('change', () => {
-            if (cb.checked) {
-              dispatchSelection.add(unit.id);
-            } else {
-              dispatchSelection.delete(unit.id);
-            }
-            renderInspector();
-          });
-          row.appendChild(cb);
-        }
-        const span = document.createElement('span');
-        span.textContent = `${formatArchetypeShort(unit.archetype)} (${unit.id}) — Pwr ${unit.power}, M${unit.mass}${formatUnitStatusTags(unit, driftPct)}`;
-        row.appendChild(span);
-        list.appendChild(row);
+        list.appendChild(
+          createUnitRowElement({
+            unit,
+            driftPct,
+            isTwin: twinIds.has(unit.id),
+            isHeld: heldUnitIds.has(unit.id),
+            ...(node.owner === 'player'
+              ? {
+                  checkbox: {
+                    disabled: unit.movedThisTurn || commandsBlocked,
+                    checked: dispatchSelection.has(unit.id),
+                    onChange: (checked) => {
+                      if (checked) {
+                        dispatchSelection.add(unit.id);
+                      } else {
+                        dispatchSelection.delete(unit.id);
+                      }
+                      renderInspector();
+                    },
+                  },
+                }
+              : {}),
+          }),
+        );
       }
       inspectorContent.appendChild(list);
     }
 
     if (node.owner === 'player') {
+      // Civilization-style per-turn prompt controls (Skip Production / Hold Fleet)
+      const unmovedNonHeld = node.fleet.filter(
+        (u) => u.owner === 'player' && !u.movedThisTurn && !heldUnitIds.has(u.id),
+      );
+      const unmovedHeld = node.fleet.filter(
+        (u) => u.owner === 'player' && !u.movedThisTurn && heldUnitIds.has(u.id),
+      );
+      if (
+        node.productionQueue.length === 0 ||
+        unmovedNonHeld.length > 0 ||
+        unmovedHeld.length > 0
+      ) {
+        const promptRow = document.createElement('div');
+        promptRow.className = 'action-row';
+
+        if (node.productionQueue.length === 0) {
+          if (!skippedNodeIds.has(node.id)) {
+            const skipBtn = document.createElement('button');
+            skipBtn.type = 'button';
+            skipBtn.id = 'btn-skip-production';
+            skipBtn.className = 'btn-small';
+            skipBtn.disabled = commandsBlocked;
+            skipBtn.textContent = 'Skip Production This Turn';
+            skipBtn.addEventListener('click', () => {
+              skippedNodeIds.add(node.id);
+              lastActionFeedback = `Skipped production prompts at ${node.name} for Turn ${presentState.turn}.`;
+              renderStrategicUi();
+            });
+            promptRow.appendChild(skipBtn);
+          } else {
+            const resumeBtn = document.createElement('button');
+            resumeBtn.type = 'button';
+            resumeBtn.className = 'btn-small';
+            resumeBtn.disabled = commandsBlocked;
+            resumeBtn.textContent = 'Resume Production Prompts';
+            resumeBtn.addEventListener('click', () => {
+              skippedNodeIds.delete(node.id);
+              renderStrategicUi();
+            });
+            promptRow.appendChild(resumeBtn);
+          }
+        }
+
+        if (unmovedNonHeld.length > 0) {
+          const holdBtn = document.createElement('button');
+          holdBtn.type = 'button';
+          holdBtn.id = 'btn-hold-fleet';
+          holdBtn.className = 'btn-small';
+          holdBtn.disabled = commandsBlocked;
+          holdBtn.textContent = `Hold / Guard Fleet (${unmovedNonHeld.length})`;
+          holdBtn.addEventListener('click', () => {
+            for (const u of unmovedNonHeld) {
+              heldUnitIds.add(u.id);
+            }
+            lastActionFeedback = `Holding ${unmovedNonHeld.length} ship(s) at ${node.name} for Turn ${presentState.turn}.`;
+            renderStrategicUi();
+          });
+          promptRow.appendChild(holdBtn);
+        }
+
+        if (unmovedHeld.length > 0) {
+          const releaseBtn = document.createElement('button');
+          releaseBtn.type = 'button';
+          releaseBtn.className = 'btn-small';
+          releaseBtn.disabled = commandsBlocked;
+          releaseBtn.textContent = `Release Held Fleet (${unmovedHeld.length})`;
+          releaseBtn.addEventListener('click', () => {
+            for (const u of unmovedHeld) {
+              heldUnitIds.delete(u.id);
+            }
+            renderStrategicUi();
+          });
+          promptRow.appendChild(releaseBtn);
+        }
+
+        inspectorContent.appendChild(promptRow);
+      }
+
       if (!profile || profile.canDeployChronalAnchor) {
-        const anchorAlloy = config.anchorAlloyCost ?? 25;
-        const anchorChrono = config.anchorChronoCost ?? 10;
+        const anchorMetal = config.anchorAlloyCost ?? 25;
+        const anchorChronium = config.anchorChronoCost ?? 10;
         const anchorHeader = document.createElement('h3');
         anchorHeader.textContent = 'Chronal Anchor (Hegemony Hub)';
         inspectorContent.appendChild(anchorHeader);
@@ -1042,16 +1858,16 @@ export function mountGameApp(seed?: number): {
           const activeTag = document.createElement('p');
           activeTag.className = 'feedback-line';
           activeTag.textContent =
-            'Chronal Anchor Active — Temporal actions from this node cost 25% less Chrono-Charge.';
+            'Chronal Anchor Active — Temporal actions from this node cost 25% less Chronium.';
           inspectorContent.appendChild(activeTag);
         } else {
           const anchorBtn = document.createElement('button');
           anchorBtn.type = 'button';
           anchorBtn.disabled =
             commandsBlocked ||
-            presentState.alloy < anchorAlloy ||
-            presentState.chronoCharge < anchorChrono;
-          anchorBtn.textContent = `Deploy Chronal Anchor (${anchorAlloy}A · ${anchorChrono}C — -25% Chrono Cost)`;
+            presentState.metal < anchorMetal ||
+            presentState.chronium < anchorChronium;
+          anchorBtn.textContent = `Deploy Chronal Anchor (${anchorMetal}M · ${anchorChronium} Chronium — -25% Chronium Cost)`;
           anchorBtn.addEventListener('click', () => {
             const res = engine.deployChronalAnchor(node.id);
             lastActionFeedback = res.ok
@@ -1085,8 +1901,8 @@ export function mountGameApp(seed?: number): {
             commandsBlocked ||
             collapse ||
             activeDebts >= maxDebts ||
-            presentState.chronoCharge < cost;
-          btn.textContent = `Borrow ${formatArchetypeShort(archetypeId)} (${cost}C · Pwr ${arch.power})`;
+            presentState.chronium < cost;
+          btn.textContent = `Borrow ${formatArchetypeShort(archetypeId)} (${cost} Chronium · Pwr ${arch.power})`;
           btn.addEventListener('click', () => {
             const res = engine.borrowFromFuture(node.id, archetypeId);
             lastActionFeedback = res.ok
@@ -1099,77 +1915,14 @@ export function mountGameApp(seed?: number): {
         inspectorContent.appendChild(borrowRow);
       }
 
-      // Production Queue
-      const queueHeader = document.createElement('h3');
-      queueHeader.textContent = `Production Queue (${node.productionQueue.length}/${config.maxProductionQueuePerNode})`;
-      inspectorContent.appendChild(queueHeader);
-
-      if (node.productionQueue.length > 0) {
-        const qList = document.createElement('div');
-        qList.className = 'unit-list';
-        node.productionQueue.forEach((job, idx) => {
-          const row = document.createElement('div');
-          row.className = 'unit-row';
-          row.style.justifyContent = 'space-between';
-          const label = document.createElement('span');
-          const status =
-            idx === 0
-              ? `${job.turnsRemaining}T left`
-              : `queued (${job.turnsRemaining}T)`;
-          label.textContent = `${formatArchetypeShort(job.archetype)} — ${status}`;
-          row.appendChild(label);
-
-          const cancelBtn = document.createElement('button');
-          cancelBtn.type = 'button';
-          cancelBtn.className = 'btn-small';
-          cancelBtn.disabled = commandsBlocked;
-          cancelBtn.textContent = `Cancel (+${job.costPaid}A)`;
-          cancelBtn.addEventListener('click', () => {
-            const res = engine.cancelProduction(node.id, job.id);
-            lastActionFeedback = res.ok
-              ? `Cancelled ${formatArchetypeShort(job.archetype)} (+${job.costPaid} Alloy refunded).`
-              : res.message;
-            renderStrategicUi();
-          });
-          row.appendChild(cancelBtn);
-          qList.appendChild(row);
-        });
-        inspectorContent.appendChild(qList);
-      }
-
-      // Production buttons
-      const prodHeader = document.createElement('h3');
-      prodHeader.textContent = 'Queue Production (Present)';
-      inspectorContent.appendChild(prodHeader);
-
-      const prodRow = document.createElement('div');
-      prodRow.className = 'action-row';
-      const buildable: UnitArchetypeId[] =
-        profile?.buildableArchetypes ?? ['frigate', 'cruiser', 'dreadnought'];
-      const queueFull =
-        node.productionQueue.length >= config.maxProductionQueuePerNode;
-      for (const archetypeId of buildable) {
-        const arch = config.unitArchetypes[archetypeId];
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.dataset.produce = archetypeId;
-        btn.disabled =
-          commandsBlocked || queueFull || presentState.alloy < arch.alloyCost;
-        btn.textContent = `+ ${formatArchetypeShort(archetypeId)} (${arch.alloyCost}A · ${arch.buildTurns}T · M${arch.mass})`;
-        btn.addEventListener('click', () => {
-          const res = engine.produceUnit(node.id, archetypeId);
-          if (res.ok) {
-            lastActionFeedback = res.unit
-              ? `Built ${arch.name} (${res.unit.id}) at ${node.name}.`
-              : `Queued ${arch.name} at ${node.name} (${arch.buildTurns} turn${arch.buildTurns === 1 ? '' : 's'}).`;
-          } else {
-            lastActionFeedback = res.message;
-          }
-          renderStrategicUi();
-        });
-        prodRow.appendChild(btn);
-      }
-      inspectorContent.appendChild(prodRow);
+      // Unified FIFO Queue + Build Ships + Build Structures
+      renderProductionControls({
+        node,
+        displayedState: presentState,
+        presentState,
+        isPastMutable: false,
+        blocked: commandsBlocked,
+      });
 
       // Conventional fleet dispatch
       const dispatchHeader = document.createElement('h3');
@@ -1235,6 +1988,7 @@ export function mountGameApp(seed?: number): {
     node: StrategicNodeState,
     present: StrategicState,
     temporalBlocked: boolean,
+    isFogged: boolean,
   ): void {
     if (node.isHomeworld && node.owner !== 'player') {
       const anchored = document.createElement('p');
@@ -1244,6 +1998,8 @@ export function mountGameApp(seed?: number): {
       return;
     }
 
+    const config = engine.getConfig();
+    const requireGate = config.requireTimeGateForJump !== false;
     const presentNode = present.nodes[node.id];
     const sameNodePresentUnits =
       presentNode && presentNode.owner === 'player'
@@ -1252,8 +2008,16 @@ export function mountGameApp(seed?: number): {
     const eligibleSameNodeIds = sameNodePresentUnits
       .filter((u) => !u.movedThisTurn && !u.unmoored)
       .map((u) => u.id);
+    const presentHasGate =
+      !requireGate ||
+      Boolean(presentNode && presentNode.structures.includes('time_gate'));
 
-    if (!presentNode || presentNode.owner !== 'player' || sameNodePresentUnits.length === 0) {
+    if (
+      !presentNode ||
+      presentNode.owner !== 'player' ||
+      sameNodePresentUnits.length === 0 ||
+      !presentHasGate
+    ) {
       const box = document.createElement('section');
       box.className = 'intervention-box';
       box.setAttribute('aria-label', '0-Hop Chronoport Restriction');
@@ -1263,15 +2027,22 @@ export function mountGameApp(seed?: number): {
       box.appendChild(title);
 
       const note = document.createElement('p');
-      note.className = 'muted';
-      note.textContent =
-        presentNode?.owner !== 'player'
-          ? `0-Hop Chronoport Rule: Ships travel strictly through time at their current spatial node (Δspace = 0). You do not hold ${node.name} in the Present (Turn ${present.turn}). Chronoport units at a node you occupy in the Present at an earlier turn, recover for 1 turn, and march across hyperlanes.`
-          : `No player ships are currently stationed at ${node.name} in the Present (Turn ${present.turn}) to chronoport down this node's timeline.`;
+      if (presentNode && presentNode.owner === 'player' && !presentHasGate) {
+        note.className = 'callout';
+        note.textContent = `Requires an active Time Gate at ${node.name} in the Present to project ships backward.`;
+      } else {
+        note.className = 'muted';
+        note.textContent =
+          presentNode?.owner !== 'player'
+            ? `0-Hop Chronoport Rule: Ships travel strictly through time at their current spatial node (Δspace = 0). You do not hold ${node.name} in the Present (Turn ${present.turn}). Chronoport units at a node with an active Time Gate you occupy in the Present, recover for 1 turn, and march across hyperlanes.`
+            : `No player ships are currently stationed at ${node.name} in the Present (Turn ${present.turn}) to chronoport down this node's timeline.`;
+      }
       box.appendChild(note);
 
-      const readyColumns = getPresentPlayerUnitsByNode().filter((g) =>
-        g.units.some((u) => !u.movedThisTurn && !u.unmoored),
+      const readyColumns = getPresentPlayerUnitsByNode().filter(
+        (g) =>
+          (!requireGate || g.hasTimeGate) &&
+          g.units.some((u) => !u.movedThisTurn && !u.unmoored),
       );
       if (readyColumns.length > 0) {
         const jumpRow = document.createElement('div');
@@ -1283,7 +2054,7 @@ export function mountGameApp(seed?: number): {
           const chip = document.createElement('button');
           chip.type = 'button';
           chip.className = 'btn-small';
-          chip.textContent = `Inspect ${col.nodeName} (${readyCount} jump-ready in Present)`;
+          chip.textContent = `Inspect ${col.nodeName} (${readyCount} ready @ Time Gate)`;
           chip.addEventListener('click', () => {
             selectedNodeId = col.nodeId;
             dispatchSelection.clear();
@@ -1293,16 +2064,21 @@ export function mountGameApp(seed?: number): {
           jumpRow.appendChild(chip);
         }
         box.appendChild(jumpRow);
+      } else if (presentNode && presentNode.owner === 'player' && !presentHasGate) {
+        const hint = document.createElement('p');
+        hint.className = 'muted';
+        hint.textContent =
+          'No Present player node currently has both an active Time Gate and jump-ready ships.';
+        box.appendChild(hint);
       }
 
       inspectorContent.appendChild(box);
       return;
     }
 
-    const config = engine.getConfig();
     const record = engine.getTurnRecord(viewedTurn);
     const turnsBack = present.turn - viewedTurn;
-    const isFriendly = node.owner === 'player';
+    const isFriendly = !isFogged && node.owner === 'player';
     const eta = computeEstimatedWaveEta(viewedTurn);
     const scarCount =
       record?.interventions.filter((i) => i.targetNodeId === node.id).length ??
@@ -1323,9 +2099,12 @@ export function mountGameApp(seed?: number): {
 
     const explain = document.createElement('p');
     explain.className = 'muted';
+    const pastGarrisonLabel = isFogged
+      ? `Tier ${node.defenseTier} + ? garrison`
+      : `Tier ${node.defenseTier} + ${node.fleet.length}u`;
     explain.textContent = isFriendly
       ? `Same-Node Chronoport + Jump Recovery: Ships at ${node.name} (Turn ${present.turn}) depart immediately, arrive at ${node.name} on Turn ${viewedTurn} in Jump Recovery (defend here on Turn ${viewedTurn}; ready to march outward on Turn ${viewedTurn + 1}), and propagate forward at +${engine.getWaveSpeedTurnsPerRound()}T/round.`
-      : `Same-Node Chronoport Strike + Jump Recovery: Ships currently holding ${node.name} in Turn ${present.turn} drop down ${node.name}'s timeline to assault its Turn ${viewedTurn} garrison (Tier ${node.defenseTier} + ${node.fleet.length}u), recover on Turn ${viewedTurn}, and can march outward on Turn ${viewedTurn + 1}.`;
+      : `Same-Node Chronoport Strike + Jump Recovery: Ships currently holding ${node.name} in Turn ${present.turn} drop down ${node.name}'s timeline to assault its Turn ${viewedTurn} garrison (${pastGarrisonLabel}), recover on Turn ${viewedTurn}, and can march outward on Turn ${viewedTurn + 1}.`;
     box.appendChild(explain);
 
     const fleetHeader = document.createElement('div');
@@ -1361,31 +2140,31 @@ export function mountGameApp(seed?: number): {
     box.appendChild(fleetHeader);
 
     const driftPct = Math.round((config.chronalDriftPenaltyPerTurn ?? 0.1) * 100);
+    const presentTwinIds = getCoexistingTwinUnitIds(sameNodePresentUnits);
     const list = document.createElement('div');
     list.className = 'unit-list';
     for (const unit of sameNodePresentUnits) {
-      const row = document.createElement('label');
-      row.className = 'unit-row';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.dataset.unitId = unit.id;
-      cb.disabled =
-        unit.movedThisTurn || Boolean(unit.unmoored) || temporalBlocked;
-      cb.checked = interventionUnitSelection.has(unit.id);
-      cb.addEventListener('change', () => {
-        if (cb.checked) {
-          interventionUnitSelection.add(unit.id);
-        } else {
-          interventionUnitSelection.delete(unit.id);
-        }
-        renderInspector();
-      });
-      row.appendChild(cb);
-
-      const text = document.createElement('span');
-      text.textContent = `${formatArchetypeShort(unit.archetype)} (${unit.id}) — Mass ${unit.mass}, Pwr ${unit.power}${formatUnitStatusTags(unit, driftPct)}`;
-      row.appendChild(text);
-      list.appendChild(row);
+      list.appendChild(
+        createUnitRowElement({
+          unit,
+          driftPct,
+          isTwin: presentTwinIds.has(unit.id),
+          checkbox: {
+            datasetUnitId: unit.id,
+            disabled:
+              unit.movedThisTurn || Boolean(unit.unmoored) || temporalBlocked,
+            checked: interventionUnitSelection.has(unit.id),
+            onChange: (checked) => {
+              if (checked) {
+                interventionUnitSelection.add(unit.id);
+              } else {
+                interventionUnitSelection.delete(unit.id);
+              }
+              renderInspector();
+            },
+          },
+        }),
+      );
     }
     box.appendChild(list);
 
@@ -1408,7 +2187,7 @@ export function mountGameApp(seed?: number): {
         costPreview.classList.add('error-text');
         costPreview.textContent = costRes.message;
       } else {
-        const affordable = present.chronoCharge >= costRes.chronoCost;
+        const affordable = present.chronium >= costRes.chronoCost;
         const modifiers: string[] = [];
         if (costRes.depthMultiplier > 1) {
           modifiers.push(`${costRes.depthMultiplier}x Depth`);
@@ -1421,7 +2200,7 @@ export function mountGameApp(seed?: number): {
         }
         const modText =
           modifiers.length > 0 ? ` [${modifiers.join(', ')}]` : '';
-        costPreview.textContent = `Chronoport Cost: ${costRes.chronoCost}C${modText} (Base ${costRes.baseChronoCost}C) | Present Available: ${present.chronoCharge}C`;
+        costPreview.textContent = `Chronoport Cost: ${costRes.chronoCost} Chronium${modText} (Base ${costRes.baseChronoCost}) | Present Available: ${present.chronium}`;
         if (!affordable) {
           costPreview.classList.add('error-text');
         } else {
@@ -1442,7 +2221,7 @@ export function mountGameApp(seed?: number): {
         fBox.className = 'forecast-box';
 
         const head = document.createElement('strong');
-        head.textContent = `Wave Impact Forecast (ETA ${eta}T): T${viewedTurn} Projected ${formatOwner(preview.targetBattlePreview.winner)} | Net Δ ${formatSigned(preview.projectedAlloyDelta)}A, ${formatSigned(preview.projectedChronoDelta)}C`;
+        head.textContent = `Wave Impact Forecast (ETA ${eta}T): T${viewedTurn} Projected ${formatOwner(preview.targetBattlePreview.winner)} | Net Δ ${formatSigned(preview.projectedAlloyDelta)}M, ${formatSigned(preview.projectedChronoDelta)} Chronium`;
         fBox.appendChild(head);
 
         for (const shift of preview.unfavorableBattleShifts) {
@@ -1533,6 +2312,7 @@ export function mountGameApp(seed?: number): {
   function renderPastInspector(
     node: StrategicNodeState,
     displayedPastState: StrategicState,
+    nodeIntel: NodeIntelRecord | undefined,
   ): void {
     const present = engine.getPresentState();
     const presentNode = present.nodes[node.id];
@@ -1543,12 +2323,25 @@ export function mountGameApp(seed?: number): {
     const turnsBack = present.turn - viewedTurn;
     const pf = present.playerFaction;
     const isProjected = engine.isTurnUnderWaveProjection(viewedTurn);
+    const isFogged =
+      nodeIntel?.visibility === 'fogged' || Boolean(node.maskedFleet);
     const temporalBlocked =
       present.matchStatus !== 'ongoing' ||
       engine.isInContestedCollapse() ||
       engine.getPendingTurnBattle() !== null ||
       engine.getPendingCascadeBattle() !== null;
 
+    if (isFogged) {
+      renderFoggedNodeSummary(node, nodeIntel, pf);
+      if (viewMode === 'past_mutable') {
+        renderPastJumpBox(node, present, temporalBlocked, true);
+        renderBackwardTransferBox(present, temporalBlocked);
+      }
+      return;
+    }
+
+    const staticPower = config.defenseTierPower[node.defenseTier];
+    const activeTurrets = node.activeTurrets ?? node.defenseTier;
     const meta = document.createElement('div');
     meta.className = 'inspector-meta';
     const stateLabel =
@@ -1557,7 +2350,7 @@ export function mountGameApp(seed?: number): {
           ? `Turn ${viewedTurn} Editable Wave Projection`
           : `Turn ${viewedTurn} Editable State`
         : `Turn ${viewedTurn} Locked Snapshot`;
-    meta.textContent = `${stateLabel}: ${formatOwner(node.owner, pf)} | Tier ${node.defenseTier} (Static Power ${config.defenseTierPower[node.defenseTier]}) | Garrison: ${node.fleet.length} | T${viewedTurn} Local Alloy: ${displayedPastState.alloy}A`;
+    meta.textContent = `${stateLabel}: ${formatOwner(node.owner, pf)} | Tier ${node.defenseTier} (Turrets: ${activeTurrets}/${node.defenseTier} · Power ${staticPower}) | Garrison: ${node.fleet.length} | T${viewedTurn} Local: ${displayedPastState.metal}M / ${displayedPastState.crystal}C | Structures: ${formatStructureList(node.structures, config)}`;
     inspectorContent.appendChild(meta);
 
     if (presentNode) {
@@ -1587,7 +2380,7 @@ export function mountGameApp(seed?: number): {
       locked.className = 'callout callout-locked';
       locked.textContent = engine.isTurnCrystallized(viewedTurn)
         ? `Turn ${viewedTurn} is ${turnsBack} turns in the past and has permanently crystallized.`
-        : `Turn ${viewedTurn} is ${turnsBack} turns back, outside your current ${reach}-turn Temporal Reach (build a Chronoscope at a Chrono Relay to reach deeper).`;
+        : `Turn ${viewedTurn} is ${turnsBack} turns back, outside your current ${reach}-turn Temporal Reach (build a Chronoscope at a Time Gate to reach deeper).`;
       inspectorContent.appendChild(locked);
       return;
     }
@@ -1608,6 +2401,7 @@ export function mountGameApp(seed?: number): {
       fleetHeader.textContent = `Turn ${viewedTurn} Stationed Fleet (${node.fleet.length})`;
       inspectorContent.appendChild(fleetHeader);
 
+      const pastTwinIds = getCoexistingTwinUnitIds(node.fleet);
       if (node.fleet.length === 0) {
         const empty = document.createElement('p');
         empty.className = 'muted';
@@ -1617,79 +2411,143 @@ export function mountGameApp(seed?: number): {
         const list = document.createElement('div');
         list.className = 'unit-list';
         for (const unit of node.fleet) {
-          const row = document.createElement('label');
-          row.className = 'unit-row';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.disabled = unit.movedThisTurn || temporalBlocked;
-          cb.checked = dispatchSelection.has(unit.id);
-          cb.addEventListener('change', () => {
-            if (cb.checked) {
-              dispatchSelection.add(unit.id);
-            } else {
-              dispatchSelection.delete(unit.id);
-            }
-            renderInspector();
-          });
-          row.appendChild(cb);
-
-          const span = document.createElement('span');
-          span.textContent = `${formatArchetypeShort(unit.archetype)} (${unit.id}) — Pwr ${unit.power}, M${unit.mass}${formatUnitStatusTags(unit, driftPct)}`;
-          row.appendChild(span);
-          list.appendChild(row);
+          list.appendChild(
+            createUnitRowElement({
+              unit,
+              driftPct,
+              isTwin: pastTwinIds.has(unit.id),
+              checkbox: {
+                disabled: unit.movedThisTurn || temporalBlocked,
+                checked: dispatchSelection.has(unit.id),
+                onChange: (checked) => {
+                  if (checked) {
+                    dispatchSelection.add(unit.id);
+                  } else {
+                    dispatchSelection.delete(unit.id);
+                  }
+                  renderInspector();
+                },
+              },
+            }),
+          );
         }
         inspectorContent.appendChild(list);
       }
 
-      // Chrono Relay Forward-Recall to Present
-      if (node.isChronoRelay) {
-        const selectedJumpers = node.fleet.filter(
+      // Time Gate Generalized Forward Projection (sourceTurn -> targetTurn)
+      if (hasActiveTimeGate(node) && node.fleet.some((u) => u.owner === 'player')) {
+        const forwardHeader = document.createElement('h3');
+        forwardHeader.textContent = 'Time Gate — Project Units Forward';
+        inspectorContent.appendChild(forwardHeader);
+
+        const eligibleTargetTurns: number[] = [];
+        for (let t = viewedTurn + 1; t <= present.turn; t += 1) {
+          const tState =
+            t === present.turn ? present : engine.getTurnPlanningState(t);
+          const tNode = tState.nodes[node.id];
+          const gateOk =
+            tNode &&
+            tNode.owner === 'player' &&
+            ((t === present.turn && config.requireTimeGateForJump === false) ||
+              hasActiveTimeGate(tNode));
+          if (gateOk) {
+            eligibleTargetTurns.push(t);
+          }
+        }
+
+        const selectedForwardUnits = node.fleet.filter(
           (u) =>
             dispatchSelection.has(u.id) &&
-            u.projectedFromTurn !== undefined &&
+            u.owner === 'player' &&
             !u.movedThisTurn &&
             !u.unmoored,
         );
-        const anyJumpersHere = node.fleet.some(
-          (u) => u.projectedFromTurn !== undefined,
-        );
-        if (anyJumpersHere) {
-          const recallHeader = document.createElement('h3');
-          recallHeader.textContent = 'Chrono Relay — Forward Recall to Present';
-          inspectorContent.appendChild(recallHeader);
 
-          const recallMass = selectedJumpers.reduce((s, u) => s + u.mass, 0);
+        if (eligibleTargetTurns.length === 0) {
+          const noTarget = document.createElement('p');
+          noTarget.className = 'muted';
+          noTarget.textContent = `No eligible future turn (T${viewedTurn + 1}..T${present.turn}) has an active player Time Gate at ${node.name}.`;
+          inspectorContent.appendChild(noTarget);
+        } else {
+          if (
+            selectedForwardTargetTurn === null ||
+            !eligibleTargetTurns.includes(selectedForwardTargetTurn)
+          ) {
+            selectedForwardTargetTurn =
+              eligibleTargetTurns[eligibleTargetTurns.length - 1]!;
+          }
+          const targetTurn = selectedForwardTargetTurn;
+
+          const forwardRow = document.createElement('div');
+          forwardRow.className = 'action-row';
+
+          const targetSelect = document.createElement('select');
+          targetSelect.id = 'select-forward-target-turn';
+          targetSelect.setAttribute('aria-label', 'Forward Projection Target Turn');
+          targetSelect.disabled = temporalBlocked;
+          for (const t of eligibleTargetTurns) {
+            const opt = document.createElement('option');
+            opt.value = String(t);
+            opt.textContent =
+              t === present.turn
+                ? `Present (T${t} · +${t - viewedTurn}T)`
+                : `Turn ${t} (+${t - viewedTurn}T)`;
+            if (t === targetTurn) {
+              opt.selected = true;
+            }
+            targetSelect.appendChild(opt);
+          }
+          targetSelect.addEventListener('change', () => {
+            const parsed = Number.parseInt(targetSelect.value, 10);
+            if (Number.isInteger(parsed)) {
+              selectedForwardTargetTurn = parsed;
+              renderInspector();
+            }
+          });
+          forwardRow.appendChild(targetSelect);
+
+          const forwardMass = selectedForwardUnits.reduce(
+            (s, u) => s + u.mass,
+            0,
+          );
           const recallRate = config.recallChronoPerMassPerTurn ?? 1;
-          const recallCost =
-            selectedJumpers.length > 0
-              ? Math.max(1, Math.ceil(recallMass * turnsBack * recallRate))
+          const turnsForward = targetTurn - viewedTurn;
+          const forwardCost =
+            selectedForwardUnits.length > 0
+              ? Math.max(1, Math.ceil(forwardMass * turnsForward * recallRate))
               : 0;
 
-          const recallBtn = document.createElement('button');
-          recallBtn.type = 'button';
-          recallBtn.disabled =
+          const forwardBtn = document.createElement('button');
+          forwardBtn.type = 'button';
+          forwardBtn.id = 'btn-project-forward';
+          forwardBtn.className = 'btn-primary';
+          forwardBtn.disabled =
             temporalBlocked ||
-            selectedJumpers.length === 0 ||
-            present.chronoCharge < recallCost;
-          recallBtn.textContent =
-            selectedJumpers.length > 0
-              ? `Recall ${selectedJumpers.length} Jumper(s) to Present (-${recallCost}C)`
-              : 'Select jumped [from TX] unit(s) above to Recall to Present';
-          recallBtn.addEventListener('click', () => {
-            const res = engine.recallUnitsToPresent(
-              viewedTurn,
-              node.id,
-              selectedJumpers.map((u) => u.id),
-            );
+            selectedForwardUnits.length === 0 ||
+            present.chronium < forwardCost;
+          const destLabel =
+            targetTurn === present.turn ? 'Present' : `T${targetTurn}`;
+          forwardBtn.textContent =
+            selectedForwardUnits.length > 0
+              ? `Project Forward (${selectedForwardUnits.length}u → ${destLabel} · -${forwardCost} Chronium)`
+              : 'Select idle unit(s) above to Project Forward';
+          forwardBtn.addEventListener('click', () => {
+            const res = engine.projectUnitsForward({
+              sourceTurn: viewedTurn,
+              targetTurn,
+              nodeId: node.id,
+              unitIds: selectedForwardUnits.map((u) => u.id),
+            });
             if (res.ok) {
               dispatchSelection.clear();
-              lastActionFeedback = `Recalled ${res.recalledUnits.length} ship(s) forward from Turn ${viewedTurn} to Present (-${res.chronoCost}C)!`;
+              lastActionFeedback = `Projected ${res.recalledUnits.length} ship(s) forward from Turn ${viewedTurn} to ${destLabel} (-${res.chronoCost} Chronium). Wave ETA ${res.wave.etaTurns}T.`;
             } else {
               lastActionFeedback = res.message;
             }
             renderStrategicUi();
           });
-          inspectorContent.appendChild(recallBtn);
+          forwardRow.appendChild(forwardBtn);
+          inspectorContent.appendChild(forwardRow);
         }
       }
 
@@ -1718,7 +2576,11 @@ export function mountGameApp(seed?: number): {
         const chronoCost = costCheck && costCheck.ok ? costCheck.chronoCost : null;
         const verb = neighbor.owner === 'player' ? 'Move' : 'Attack';
         const costSuffix =
-          chronoCost !== null ? ` · -${chronoCost}C` : enemyHomeBlocked ? ' · [HQ Anchored]' : '';
+          chronoCost !== null
+            ? ` · -${chronoCost} Chronium`
+            : enemyHomeBlocked
+              ? ' · [HQ Anchored]'
+              : '';
 
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1727,7 +2589,7 @@ export function mountGameApp(seed?: number): {
           enemyHomeBlocked ||
           !costCheck ||
           !costCheck.ok ||
-          present.chronoCharge < (chronoCost ?? 0);
+          present.chronium < (chronoCost ?? 0);
         btn.textContent = `${verb} → ${neighbor.name} (T${neighbor.defenseTier}${costSuffix})`;
         btn.addEventListener('click', () => {
           const res = engine.issueHistoricalCommand(viewedTurn, {
@@ -1738,7 +2600,7 @@ export function mountGameApp(seed?: number): {
           });
           if (res.ok) {
             dispatchSelection.clear();
-            lastActionFeedback = `Issued Turn ${viewedTurn} dispatch to ${neighbor.name} (-${res.chronoCost}C). Time Wave (${res.wave.id}) ETA ${res.wave.etaTurns}T.`;
+            lastActionFeedback = `Issued Turn ${viewedTurn} dispatch to ${neighbor.name} (-${res.chronoCost} Chronium). Time Wave (${res.wave.id}) ETA ${res.wave.etaTurns}T.`;
           } else {
             lastActionFeedback = res.message;
           }
@@ -1793,8 +2655,8 @@ export function mountGameApp(seed?: number): {
           cancelBtn.disabled =
             temporalBlocked ||
             !cancelCostRes.ok ||
-            present.chronoCharge < cancelCost;
-          cancelBtn.textContent = `Cancel (-${cancelCost}C)`;
+            present.chronium < cancelCost;
+          cancelBtn.textContent = `Cancel (-${cancelCost} Chronium)`;
           cancelBtn.addEventListener('click', () => {
             const res = engine.issueHistoricalCommand(viewedTurn, {
               type: 'cancel_dispatch',
@@ -1803,7 +2665,7 @@ export function mountGameApp(seed?: number): {
               commandIndex: entry.idx,
             });
             lastActionFeedback = res.ok
-              ? `Cancelled Turn ${viewedTurn} fleet order to ${toName} (-${res.chronoCost}C).`
+              ? `Cancelled Turn ${viewedTurn} fleet order to ${toName} (-${res.chronoCost} Chronium).`
               : res.message;
             renderStrategicUi();
           });
@@ -1813,112 +2675,14 @@ export function mountGameApp(seed?: number): {
         inspectorContent.appendChild(outList);
       }
 
-      // Retroactive Production Queue & Cancel
-      const queueHeader = document.createElement('h3');
-      queueHeader.textContent = `Turn ${viewedTurn} Production Queue (${node.productionQueue.length}/${config.maxProductionQueuePerNode})`;
-      inspectorContent.appendChild(queueHeader);
-
-      if (node.productionQueue.length > 0) {
-        const qList = document.createElement('div');
-        qList.className = 'unit-list';
-        node.productionQueue.forEach((job, idx) => {
-          const row = document.createElement('div');
-          row.className = 'unit-row';
-          row.style.justifyContent = 'space-between';
-          const label = document.createElement('span');
-          const status =
-            idx === 0
-              ? `${job.turnsRemaining}T left`
-              : `queued (${job.turnsRemaining}T)`;
-          label.textContent = `${formatArchetypeShort(job.archetype)} — ${status}`;
-          row.appendChild(label);
-
-          const cancelCostRes = engine.calculateHistoricalCommandCost(
-            viewedTurn,
-            {
-              type: 'cancel_production',
-              nodeId: node.id,
-              jobId: job.id,
-            },
-          );
-          const cancelChrono = cancelCostRes.ok ? cancelCostRes.chronoCost : 0;
-
-          const cancelBtn = document.createElement('button');
-          cancelBtn.type = 'button';
-          cancelBtn.className = 'btn-small';
-          cancelBtn.disabled =
-            temporalBlocked ||
-            !cancelCostRes.ok ||
-            present.chronoCharge < cancelChrono;
-          cancelBtn.textContent = `Cancel (+${job.costPaid}A @ T${viewedTurn} · -${cancelChrono}C)`;
-          cancelBtn.addEventListener('click', () => {
-            const res = engine.issueHistoricalCommand(viewedTurn, {
-              type: 'cancel_production',
-              nodeId: node.id,
-              jobId: job.id,
-            });
-            lastActionFeedback = res.ok
-              ? `Cancelled ${formatArchetypeShort(job.archetype)} on Turn ${viewedTurn} (+${job.costPaid} T${viewedTurn} Alloy, -${res.chronoCost}C).`
-              : res.message;
-            renderStrategicUi();
-          });
-          row.appendChild(cancelBtn);
-          qList.appendChild(row);
-        });
-        inspectorContent.appendChild(qList);
-      }
-
-      // Retroactive Queue Production Buttons (Dual-Resource: T-k Alloy + Present Chrono)
-      const prodHeader = document.createElement('h3');
-      prodHeader.textContent = `Queue Retroactive Production (Spends T${viewedTurn} Alloy + Present Chrono)`;
-      inspectorContent.appendChild(prodHeader);
-
-      const prodRow = document.createElement('div');
-      prodRow.className = 'action-row';
-      const buildable: UnitArchetypeId[] =
-        profile?.buildableArchetypes ?? ['frigate', 'cruiser', 'dreadnought'];
-      for (const archetypeId of buildable) {
-        const arch = config.unitArchetypes[archetypeId];
-        const costRes = engine.calculateHistoricalCommandCost(viewedTurn, {
-          type: 'produce_unit',
-          nodeId: node.id,
-          archetype: archetypeId,
-        });
-        const chronoNeed = costRes.ok
-          ? costRes.chronoCost
-          : Math.max(
-              1,
-              Math.ceil(
-                arch.mass *
-                  turnsBack *
-                  (config.historicalProduceChronoPerMass ?? 2),
-              ),
-            );
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.dataset.producePast = archetypeId;
-        btn.disabled =
-          temporalBlocked ||
-          !costRes.ok ||
-          present.chronoCharge < chronoNeed;
-        btn.textContent = `+ ${formatArchetypeShort(archetypeId)} (${arch.alloyCost}A @ T${viewedTurn} + ${chronoNeed}C · ${arch.buildTurns}T)`;
-        btn.addEventListener('click', () => {
-          const res = engine.issueHistoricalCommand(viewedTurn, {
-            type: 'produce_unit',
-            nodeId: node.id,
-            archetype: archetypeId,
-          });
-          if (res.ok) {
-            const finishTurn = viewedTurn + arch.buildTurns;
-            lastActionFeedback = `Queued ${arch.name} at ${node.name} on Turn ${viewedTurn} (finishes Turn ${finishTurn}; -${arch.alloyCost} T${viewedTurn} Alloy, -${res.chronoCost}C). Wave ETA ${res.wave.etaTurns}T.`;
-          } else {
-            lastActionFeedback = res.message;
-          }
-          renderStrategicUi();
-        });
-        prodRow.appendChild(btn);
-      }
-      inspectorContent.appendChild(prodRow);
+      // Unified FIFO Queue + Build Ships + Build Structures (Mutable Past)
+      renderProductionControls({
+        node,
+        displayedState: displayedPastState,
+        presentState: present,
+        isPastMutable: true,
+        blocked: temporalBlocked,
+      });
 
       // Retroactive Chronal Anchor (Hegemony)
       if ((!profile || profile.canDeployChronalAnchor) && !node.isAnchored) {
@@ -1926,8 +2690,8 @@ export function mountGameApp(seed?: number): {
           type: 'deploy_anchor',
           nodeId: node.id,
         });
-        const anchorAlloy = config.anchorAlloyCost ?? 25;
-        const anchorChrono = anchorCostRes.ok
+        const anchorMetal = config.anchorAlloyCost ?? 25;
+        const anchorChronium = anchorCostRes.ok
           ? anchorCostRes.chronoCost
           : (config.anchorChronoCost ?? 10) + turnsBack * 2;
         const anchorBtn = document.createElement('button');
@@ -1935,15 +2699,15 @@ export function mountGameApp(seed?: number): {
         anchorBtn.disabled =
           temporalBlocked ||
           !anchorCostRes.ok ||
-          present.chronoCharge < anchorChrono;
-        anchorBtn.textContent = `Deploy Retroactive Chronal Anchor (${anchorAlloy}A @ T${viewedTurn} + ${anchorChrono}C)`;
+          present.chronium < anchorChronium;
+        anchorBtn.textContent = `Deploy Retroactive Chronal Anchor (${anchorMetal}M @ T${viewedTurn} + ${anchorChronium} Chronium)`;
         anchorBtn.addEventListener('click', () => {
           const res = engine.issueHistoricalCommand(viewedTurn, {
             type: 'deploy_anchor',
             nodeId: node.id,
           });
           lastActionFeedback = res.ok
-            ? `Deployed Chronal Anchor at ${node.name} on Turn ${viewedTurn} (-${res.chronoCost}C).`
+            ? `Deployed Chronal Anchor at ${node.name} on Turn ${viewedTurn} (-${res.chronoCost} Chronium).`
             : res.message;
           renderStrategicUi();
         });
@@ -1952,12 +2716,14 @@ export function mountGameApp(seed?: number): {
     }
 
     // Backward Fleet Jump Box (Friendly Reinforce OR Enemy Strike)
-    renderPastJumpBox(node, present, temporalBlocked);
+    renderPastJumpBox(node, present, temporalBlocked, false);
+    // Backward Resource Transfer Panel (Always visible on mutable past turn)
+    renderBackwardTransferBox(present, temporalBlocked);
   }
 
   function renderInspector(): void {
     pruneSelections();
-    const displayed = getDisplayedStrategicState();
+    const { state: displayed, intel } = getDisplayedPlayerView();
     clearElement(inspectorContent);
 
     const node = selectedNodeId ? displayed.nodes[selectedNodeId] : undefined;
@@ -1973,10 +2739,11 @@ export function mountGameApp(seed?: number): {
     heading.textContent = node.name;
     inspectorContent.appendChild(heading);
 
+    const nodeIntel = intel[node.id];
     if (getViewMode() === 'present') {
-      renderPresentInspector(node, displayed);
+      renderPresentInspector(node, displayed, nodeIntel);
     } else {
-      renderPastInspector(node, displayed);
+      renderPastInspector(node, displayed, nodeIntel);
     }
 
     if (lastActionFeedback) {
@@ -2094,12 +2861,18 @@ export function mountGameApp(seed?: number): {
     let playerAlive = 0;
     let enemyAlive = 0;
     let injectedSelected = 0;
+    let twinSelected = 0;
+    let twinAlive = 0;
+    let timeSicknessAlive = 0;
     for (const unit of state.units) {
       if (!unit.alive) continue;
       if (unit.team === 'player') {
         playerAlive += 1;
-        if (unit.origin === 'injected' && selectedIds.has(unit.id)) {
-          injectedSelected += 1;
+        if (unit.isTwin) twinAlive += 1;
+        if (unit.unmoored || unit.chronalDriftStacks > 0) timeSicknessAlive += 1;
+        if (selectedIds.has(unit.id)) {
+          if (unit.origin === 'injected') injectedSelected += 1;
+          if (unit.isTwin) twinSelected += 1;
         }
       } else {
         enemyAlive += 1;
@@ -2107,7 +2880,7 @@ export function mountGameApp(seed?: number): {
     }
 
     if (activeBattle.kind === 'intervention') {
-      tacticalTitle.textContent = `${state.label} | Projected from Turn ${activeBattle.prepared.executedAtTurn} (-${activeBattle.prepared.chronoCost} Chrono)`;
+      tacticalTitle.textContent = `${state.label} | Projected from Turn ${activeBattle.prepared.executedAtTurn} (-${activeBattle.prepared.chronoCost} Chronium)`;
     } else if (activeBattle.kind === 'cascade') {
       tacticalTitle.textContent = `${state.label} | Downstream Ripple Conflict`;
     } else if (activeBattle.pendingBattle.isWaveBattle) {
@@ -2117,11 +2890,20 @@ export function mountGameApp(seed?: number): {
     }
 
     tacticalTime.textContent = `t = ${(state.tick / state.tickRate).toFixed(1)}s (tick ${state.tick})`;
+    const selTags: string[] = [];
+    if (injectedSelected > 0) selTags.push(`${injectedSelected} injected`);
+    if (twinSelected > 0) selTags.push(`${twinSelected} Twin`);
     tacticalSelected.textContent =
-      injectedSelected > 0
-        ? `Selected: ${selectedIds.size} (${injectedSelected} injected)`
+      selTags.length > 0
+        ? `Selected: ${selectedIds.size} (${selTags.join(', ')})`
         : `Selected: ${selectedIds.size}`;
-    tacticalCounts.textContent = `Player: ${playerAlive} | Enemy: ${enemyAlive}`;
+    const statusTags: string[] = [];
+    if (twinAlive > 0) statusTags.push(`${twinAlive} Twin`);
+    if (timeSicknessAlive > 0) statusTags.push(`${timeSicknessAlive} Time Sickness`);
+    tacticalCounts.textContent =
+      statusTags.length > 0
+        ? `Player: ${playerAlive} (${statusTags.join(' · ')}) | Enemy: ${enemyAlive}`
+        : `Player: ${playerAlive} | Enemy: ${enemyAlive}`;
     btnTacticalAttackMove.dataset.active = String(
       tacticalInput.isAttackMoveMode(),
     );
@@ -2179,6 +2961,7 @@ export function mountGameApp(seed?: number): {
       selectedUnitIds: tacticalInput.getSelectedUnitIds(),
       dragBox: tacticalInput.getDragBox(),
       attackMoveMode: tacticalInput.isAttackMoveMode(),
+      hoveredHardpoint: tacticalInput.getHoveredHardpoint(),
     });
   }
 
@@ -2370,14 +3153,37 @@ export function mountGameApp(seed?: number): {
       playerFaction: selectedFaction,
     });
     viewedTurn = engine.getCurrentTurn();
+    lastSeenPresentTurn = viewedTurn;
     selectedNodeId = 'hegemony_home';
     hoveredNodeId = null;
     dispatchSelection.clear();
     interventionUnitSelection.clear();
+    skippedNodeIds.clear();
+    heldUnitIds.clear();
+    selectedForwardTargetTurn = null;
     setLatestRipple(null);
     const factionName = engine.getFactionProfile()?.name ?? selectedFaction;
     lastActionFeedback = `Started a new ${factionName} match.`;
     renderStrategicUi();
+  }
+
+  function triggerEndTurn(): void {
+    if (getViewMode() !== 'present') return;
+    const res = engine.beginTurnResolution();
+    if (!res.ok) {
+      lastActionFeedback = res.message;
+      renderStrategicUi();
+      return;
+    }
+    if (res.status === 'awaiting_battle') {
+      selectedNodeId = getBattleFocusNodeId(res.battle);
+      lastActionFeedback = res.battle.isWaveBattle
+        ? `Time Wave conflict at Turn ${res.battle.turn} (${res.battle.nodeName}) awaiting decision.`
+        : `Turn ${res.battle.turn} battle awaiting decision at ${res.battle.nodeName}.`;
+      renderStrategicUi();
+      return;
+    }
+    handleTurnResolutionCompleted(res.state.turn);
   }
 
   // --- Event Wiring ---
@@ -2398,21 +3204,27 @@ export function mountGameApp(seed?: number): {
 
   btnEndTurn.addEventListener('click', () => {
     if (getViewMode() !== 'present') return;
-    const res = engine.beginTurnResolution();
-    if (!res.ok) {
-      lastActionFeedback = res.message;
+    const present = engine.getPresentState();
+    const { nextIdleSystem, nextReadyFleetNode } = findNextTurnPrompt(present);
+    if (nextIdleSystem) {
+      selectedNodeId = nextIdleSystem.id;
+      dispatchSelection.clear();
+      lastActionFeedback = `Idle system prompt: ${nextIdleSystem.name} has an open production slot.`;
       renderStrategicUi();
       return;
     }
-    if (res.status === 'awaiting_battle') {
-      selectedNodeId = getBattleFocusNodeId(res.battle);
-      lastActionFeedback = res.battle.isWaveBattle
-        ? `Time Wave conflict at Turn ${res.battle.turn} (${res.battle.nodeName}) awaiting decision.`
-        : `Turn ${res.battle.turn} battle awaiting decision at ${res.battle.nodeName}.`;
+    if (nextReadyFleetNode) {
+      selectedNodeId = nextReadyFleetNode.id;
+      dispatchSelection.clear();
+      lastActionFeedback = `Ready fleet prompt: ${nextReadyFleetNode.name} has unmoved ships.`;
       renderStrategicUi();
       return;
     }
-    handleTurnResolutionCompleted(res.state.turn);
+    triggerEndTurn();
+  });
+
+  btnForceEndTurn.addEventListener('click', () => {
+    triggerEndTurn();
   });
 
   btnBattleAutoresolve.addEventListener('click', () => {

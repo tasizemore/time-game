@@ -8,6 +8,29 @@ export type HomeworldDefeatMode = 'immediate' | 'wave_grace';
 
 export type DefenseTier = 1 | 2 | 3 | 4;
 
+export type StructureTypeId =
+  | 'metal_extractor'
+  | 'crystal_refinery'
+  | 'orbital_defense'
+  | 'time_gate'
+  | 'chronoscope'
+  | 'chronium_spire';
+
+export interface StructureDefinitionConfig {
+  id: StructureTypeId;
+  name: string;
+  metalCost: number;
+  crystalCost: number;
+  buildTurns: number;
+  maxPerNode: number;
+  requiresTimeGate?: boolean;
+  metalIncomeBonus?: number;
+  crystalIncomeBonus?: number;
+  defenseTierBonus?: number;
+  temporalReachBonus?: number;
+  chroniumIncomeBonus?: number;
+}
+
 export type UnitArchetypeId =
   | 'militia'
   | 'frigate'
@@ -23,6 +46,8 @@ export interface UnitArchetypeConfig {
   power: number;
   mass: number;
   alloyCost: number;
+  metalCost?: number;
+  crystalCost?: number;
   buildTurns: number;
   borrowChronoCost?: number;
 }
@@ -60,15 +85,26 @@ export interface MapNodeConfig {
   isChronoRelay?: boolean;
   defenseTier: DefenseTier;
   alloyIncome: number;
+  metalIncome?: number;
+  crystalIncome?: number;
   chronoIncome: number;
+  initialStructures?: StructureTypeId[];
   initialFleet: UnitArchetypeId[];
   neighbors: string[];
 }
 
 export interface StrategicConfig {
   startingAlloy: number;
+  startingMetal?: number;
+  startingCrystal?: number;
   startingRivalAlloy?: number;
+  startingRivalMetal?: number;
+  startingRivalCrystal?: number;
   startingChronoCharge: number;
+  startingChronium?: number;
+  baseChroniumIncome?: number;
+  requireTimeGateForJump?: boolean;
+  structureDefinitions?: Record<StructureTypeId, StructureDefinitionConfig>;
   chronoCostPerMassPerTurn: number;
   eventHorizonTurns: number;
   maxCrystallizationHorizon?: number;
@@ -80,12 +116,15 @@ export interface StrategicConfig {
   historicalDispatchChronoPerMass?: number;
   historicalCancelBaseChrono?: number;
   recallChronoPerMassPerTurn?: number;
+  backwardTransferTaxRate?: number;
+  backwardTransferChronoPerVolumePerTurn?: number;
   chronoscopeAlloyCost?: number;
   chronoscopeChronoCost?: number;
   chronoscopeReachBonus?: number;
   minorUpgradeIntervalTurns: number;
   maxDefenseTier: DefenseTier;
   maxProductionQueuePerNode: number;
+  passiveShipRepairPerTurn?: number;
   defaultPlayerFaction?: MajorFactionId;
   factionProfiles?: Record<MajorFactionId, FactionProfileConfig>;
   debtRepaymentTurns?: number;
@@ -107,20 +146,26 @@ export interface UnitInstance {
   mass: number;
   createdTurn: number;
   movedThisTurn: boolean;
+  hpRatio?: number;
   unmoored?: boolean;
   chronalDriftTurns?: number;
   isBorrowed?: boolean;
   borrowedDebtId?: string;
   projectedFromTurn?: number;
+  lineageRootId?: string;
 }
 
 export interface ProductionJob {
   id: string;
-  archetype: UnitArchetypeId;
+  kind?: 'unit' | 'structure';
+  archetype?: UnitArchetypeId;
+  structureId?: StructureTypeId;
   owner: FactionId;
   turnsRemaining: number;
   totalTurns: number;
   costPaid: number;
+  metalCostPaid?: number;
+  crystalCostPaid?: number;
   resultUnitId?: string;
 }
 
@@ -134,9 +179,17 @@ export interface StrategicNodeState {
   isAnchored: boolean;
   hasChronoscope?: boolean;
   paradoxStunTurns: number;
+  baseDefenseTier?: DefenseTier;
   defenseTier: DefenseTier;
+  activeTurrets?: number;
+  maskedFleet?: boolean;
+  baseMetalIncome: number;
+  baseCrystalIncome: number;
+  metalIncome: number;
+  crystalIncome: number;
   alloyIncome: number;
   chronoIncome: number;
+  structures: StructureTypeId[];
   fleet: UnitInstance[];
   productionQueue: ProductionJob[];
   /** Counts completed turns held continuously by the Minor Faction for turtling upgrades. */
@@ -155,8 +208,13 @@ export interface StrategicState {
   turn: number;
   playerFaction: MajorFactionId;
   alloy: number;
+  metal: number;
+  crystal: number;
   rivalAlloy: number;
+  rivalMetal: number;
+  rivalCrystal: number;
   chronoCharge: number;
+  chronium: number;
   chronoIncomePenaltyTurns: number;
   temporalDebts: TemporalDebtEntry[];
   matchStatus: MatchStatus;
@@ -180,6 +238,7 @@ export interface BattleInput {
   injectedUnits: UnitInstance[];
   defenderOwner: FactionId;
   defenderTier: DefenseTier;
+  defenderActiveTurrets?: number;
   defenderStaticPower: number;
   defenderUnits: UnitInstance[];
 }
@@ -202,6 +261,7 @@ export interface BattleRecord {
   winner: FactionId;
   survivingAttackers: UnitInstance[];
   survivingDefenders: UnitInstance[];
+  survivingDefenderTurrets?: number;
   ownershipFlipped: boolean;
 }
 
@@ -210,6 +270,12 @@ export type TurnCommand =
       type: 'produce_unit';
       nodeId: string;
       archetype: UnitArchetypeId;
+      historicalCommandId?: string;
+    }
+  | {
+      type: 'produce_structure';
+      nodeId: string;
+      structureId: StructureTypeId;
       historicalCommandId?: string;
     }
   | {
@@ -253,6 +319,7 @@ export type TurnCommand =
       targetNodeId: string;
       chronoCost: number;
       consumedUnitIds: string[];
+      isZeroHop?: boolean;
     }
   | {
       type: 'temporal_edit_cost';
@@ -271,15 +338,34 @@ export type TurnCommand =
       type: 'temporal_recall_arrival';
       recallId: string;
       sourceTurn: number;
+      targetTurn?: number;
       fallbackNodeId: string;
       chronoCost: number;
+      paidInPresent?: boolean;
       recalledUnits: UnitInstance[];
+    }
+  | {
+      type: 'temporal_resource_departure';
+      transferId: string;
+      targetTurn: number;
+      metalSent: number;
+      crystalSent: number;
+      chronoCost: number;
+    }
+  | {
+      type: 'temporal_resource_arrival';
+      transferId: string;
+      sourcePresentTurn: number;
+      metalReceived: number;
+      crystalReceived: number;
     };
 
 export interface TacticalOutcomeOverride {
   winner: 'player' | 'enemy';
   survivingPlayerUnitIds: string[];
   survivingEnemyUnitIds: string[];
+  unitHpRatios?: Record<string, number>;
+  survivingTurretCount?: number;
   /** Optional sorted roster guards so cached tactical results fall back cleanly if an earlier turn rewrite changes the battle forces. */
   expectedAttackerIds?: string[];
   expectedDefenderIds?: string[];
@@ -308,6 +394,19 @@ export interface TemporalInterventionRecord {
   tacticalOutcome?: TacticalOutcomeOverride;
 }
 
+export type NodeVisibilityState = 'visible' | 'fogged';
+
+export interface NodeIntelRecord {
+  nodeId: string;
+  visibility: NodeVisibilityState;
+  lastKnownOwner: FactionId;
+  lastKnownDefenseTier: DefenseTier;
+  lastKnownStructures: StructureTypeId[];
+  lastSeenTurn: number;
+}
+
+export type TurnIntelSnapshot = Record<string, NodeIntelRecord>;
+
 export interface TurnRecord {
   turn: number;
   /** Full strategic state captured at the START of `turn` (before commands, battles, minor AI, or end-of-turn income). */
@@ -316,6 +415,7 @@ export interface TurnRecord {
   interventions: TemporalInterventionRecord[];
   battleOverrides?: BattleOverrideRecord[];
   battles: BattleRecord[];
+  playerIntel?: TurnIntelSnapshot;
   crystallized: boolean;
 }
 
@@ -334,6 +434,11 @@ export type HistoricalActionSpec =
       type: 'produce_unit';
       nodeId: string;
       archetype: UnitArchetypeId;
+    }
+  | {
+      type: 'produce_structure';
+      nodeId: string;
+      structureId: StructureTypeId;
     }
   | {
       type: 'cancel_production';
@@ -364,6 +469,8 @@ export interface HistoricalCommandCostBreakdown {
   actionMass: number;
   historicalAlloyCost: number;
   historicalAlloyRefund: number;
+  historicalCrystalCost?: number;
+  historicalCrystalRefund?: number;
   baseChronoCost: number;
   depthMultiplier: number;
   scarCount: number;
@@ -377,6 +484,31 @@ export interface TemporalJumpRequest {
   targetNodeId: string;
   unitIds: string[];
   tacticalOutcome?: TacticalOutcomeOverride;
+}
+
+export interface ForwardProjectionRequest {
+  sourceTurn: number;
+  targetTurn: number;
+  nodeId: string;
+  unitIds: readonly string[];
+}
+
+export interface BackwardResourceTransferRequest {
+  targetTurn: number;
+  metal: number;
+  crystal: number;
+}
+
+export interface BackwardTransferCostBreakdown {
+  turnsBack: number;
+  metalSent: number;
+  crystalSent: number;
+  metalReceived: number;
+  crystalReceived: number;
+  taxRate: number;
+  scarCount: number;
+  scarMultiplier: number;
+  chronoCost: number;
 }
 
 export interface WaveNodeImpactPreview {
@@ -399,6 +531,9 @@ export type ActionErrorCode =
   | 'UNIT_ALREADY_MOVED'
   | 'UNIT_UNMOORED'
   | 'INSUFFICIENT_ALLOY'
+  | 'INSUFFICIENT_CRYSTAL'
+  | 'STRUCTURE_LIMIT_REACHED'
+  | 'TIME_GATE_REQUIRED'
   | 'PRODUCTION_QUEUE_FULL'
   | 'PRODUCTION_JOB_NOT_FOUND'
   | 'NODE_ALREADY_ANCHORED'
@@ -422,7 +557,8 @@ export type ActionErrorCode =
   | 'MAX_HORIZON_REACHED'
   | 'NOT_ANACHRONISTIC_UNIT'
   | 'ORDER_NOT_FOUND'
-  | 'NOT_SAME_NODE_CHRONOPORT';
+  | 'NOT_SAME_NODE_CHRONOPORT'
+  | 'INVALID_RESOURCE_AMOUNT';
 
 export interface PendingTurnBattle {
   id: string;
@@ -438,6 +574,7 @@ export interface PendingTurnBattle {
   attackerOwner: FactionId;
   defenderOwner: FactionId;
   defenderTier: DefenseTier;
+  defenderActiveTurrets?: number;
   defenderStaticPower: number;
   attackerUnits: UnitInstance[];
   injectedUnits: UnitInstance[];
@@ -600,6 +737,8 @@ export interface PreparedIntervention {
   injectedUnits: UnitInstance[];
   defenderOwner: FactionId;
   defenderTier: DefenseTier;
+  defenderActiveTurrets?: number;
+  defenderStaticPower?: number;
   defenderUnits: UnitInstance[];
   hasHistoricalBattle: boolean;
   seed: number;

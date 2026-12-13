@@ -47,89 +47,39 @@ function distributeY(index: number, total: number, minY: number, maxY: number): 
   return Math.round(minY + t * (maxY - minY));
 }
 
-/**
- * Translates a validated, read-only PreparedIntervention into a deterministic
- * TacticalBattleRecord:
- * - Locked originalDeployment.player: original Turn T player attackers (left-mid formation)
- * - Locked originalDeployment.enemy: defenderTier static defense turrets + defender garrison ships
- * - injectedUnits: projected present strike force arriving at the left map edge at t = 0
- *
- * All mobile strategic units retain their exact strategic `UnitInstance.id` so tactical
- * survivors map 1-to-1 back into the strategic timeline engine.
- */
-export function buildTacticalBattleRecord(
-  prepared: PreparedIntervention,
-): TacticalBattleRecord {
-  const playerDeployment: DeployedUnitSpec[] = prepared.originalAttackers.map(
-    (unit, index) => {
-      const col = Math.floor(index / 6);
-      const row = index % 6;
-      const rowsInCol = Math.min(6, prepared.originalAttackers.length - col * 6);
-      return {
-        id: unit.id,
-        archetype: mapStrategicToTacticalArchetype(unit.archetype),
-        x: 185 + col * 36 + (row % 2 === 0 ? 0 : 18),
-        y: distributeY(row, rowsInCol, 130, 410),
-        facing: 0,
-        unmoored: Boolean(unit.unmoored),
-      };
-    },
-  );
-
-  const enemyDeployment: DeployedUnitSpec[] = [];
-
-  // Static Defense Turrets: 1 turret per Defense Tier (Tier 1..4).
-  const turretCount = prepared.defenderTier;
-  for (let i = 0; i < turretCount; i += 1) {
-    const y = distributeY(i, turretCount, 125, 415);
-    const arcOffset = turretCount > 1 && (i === 0 || i === turretCount - 1) ? -25 : 10;
-    enemyDeployment.push({
-      id: `static_turret_${prepared.targetNodeId}_${i + 1}`,
-      archetype: 'defense_turret',
-      x: 755 + arcOffset,
-      y,
-      facing: Math.PI,
-    });
+function computeTwinRoots(units: readonly UnitInstance[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const unit of units) {
+    const rootId = unit.lineageRootId ?? unit.id;
+    counts.set(rootId, (counts.get(rootId) ?? 0) + 1);
   }
+  const twins = new Set<string>();
+  for (const [rootId, count] of counts.entries()) {
+    if (count >= 2) {
+      twins.add(rootId);
+    }
+  }
+  return twins;
+}
 
-  // Mobile enemy garrison ships stationed in front of static fortifications.
-  prepared.defenderUnits.forEach((unit, index) => {
-    const col = Math.floor(index / 6);
-    const row = index % 6;
-    const rowsInCol = Math.min(6, prepared.defenderUnits.length - col * 6);
-    enemyDeployment.push({
-      id: unit.id,
-      archetype: mapStrategicToTacticalArchetype(unit.archetype),
-      x: 665 - col * 34,
-      y: distributeY(row, rowsInCol, 145, 395),
-      facing: Math.PI,
-      unmoored: Boolean(unit.unmoored),
-    });
-  });
-
-  // Injected future strike force arriving at the left map edge at t = 0.
-  const injectedUnits: InjectedUnitSpec[] = prepared.injectedUnits.map(
-    (unit, index) => ({
-      id: unit.id,
-      archetype: mapStrategicToTacticalArchetype(unit.archetype),
-      entryEdge: 'left',
-      y: distributeY(index, prepared.injectedUnits.length, 140, 400),
-      unmoored: Boolean(unit.unmoored),
-    }),
-  );
-
+function buildUnitTacticalFields(
+  unit: UnitInstance,
+  twinRoots: ReadonlySet<string>,
+): Pick<
+  DeployedUnitSpec,
+  'unmoored' | 'chronalDriftStacks' | 'initialHpRatio' | 'lineageRootId' | 'isTwin'
+> {
+  const rootId = unit.lineageRootId ?? unit.id;
   return {
-    id: `tactical_${prepared.interventionId}_${prepared.targetNodeId}_t${prepared.targetTurn}`,
-    label: `Intervention: ${prepared.targetNodeName} (Turn ${prepared.targetTurn}, Tier ${prepared.defenderTier})`,
-    seed: prepared.seed,
-    defenderTeam: 'enemy',
-    mapWidth: INTERVENTION_BATTLE_WIDTH,
-    mapHeight: INTERVENTION_BATTLE_HEIGHT,
-    originalDeployment: {
-      player: playerDeployment,
-      enemy: enemyDeployment,
-    },
-    injectedUnits,
+    unmoored: Boolean(unit.unmoored),
+    ...(unit.chronalDriftTurns !== undefined
+      ? { chronalDriftStacks: unit.chronalDriftTurns }
+      : {}),
+    ...(unit.hpRatio !== undefined ? { initialHpRatio: unit.hpRatio } : {}),
+    ...(unit.lineageRootId !== undefined
+      ? { lineageRootId: unit.lineageRootId }
+      : {}),
+    isTwin: twinRoots.has(rootId),
   };
 }
 
@@ -140,6 +90,7 @@ function buildFleetSpecs(
   facing: number,
   minY: number,
   maxY: number,
+  twinRoots: ReadonlySet<string>,
 ): DeployedUnitSpec[] {
   return units.map((unit, index) => {
     const col = Math.floor(index / 6);
@@ -151,9 +102,22 @@ function buildFleetSpecs(
       x: baseX + col * colStepX + (row % 2 === 0 ? 0 : colStepX >= 0 ? 14 : -14),
       y: distributeY(row, rowsInCol, minY, maxY),
       facing,
-      unmoored: Boolean(unit.unmoored),
+      ...buildUnitTacticalFields(unit, twinRoots),
     };
   });
+}
+
+function buildInjectedSpecs(
+  units: readonly UnitInstance[],
+  twinRoots: ReadonlySet<string>,
+): InjectedUnitSpec[] {
+  return units.map((unit, index) => ({
+    id: unit.id,
+    archetype: mapStrategicToTacticalArchetype(unit.archetype),
+    entryEdge: 'left',
+    y: distributeY(index, units.length, 140, 400),
+    ...buildUnitTacticalFields(unit, twinRoots),
+  }));
 }
 
 function buildStaticTurretSpecs(
@@ -179,6 +143,77 @@ function buildStaticTurretSpecs(
 }
 
 /**
+ * Translates a validated, read-only PreparedIntervention into a deterministic
+ * TacticalBattleRecord:
+ * - Locked originalDeployment.player: original Turn T player attackers (left-mid formation)
+ * - Locked originalDeployment.enemy: active static defense turrets + defender garrison ships
+ * - injectedUnits: projected present strike force arriving at the left map edge at t = 0
+ *
+ * All mobile strategic units retain their exact strategic `UnitInstance.id` so tactical
+ * survivors map 1-to-1 back into the strategic timeline engine.
+ */
+export function buildTacticalBattleRecord(
+  prepared: PreparedIntervention,
+): TacticalBattleRecord {
+  const playerTwinRoots = computeTwinRoots([
+    ...prepared.originalAttackers,
+    ...prepared.injectedUnits,
+  ]);
+  const enemyTwinRoots = computeTwinRoots(prepared.defenderUnits);
+
+  const playerDeployment: DeployedUnitSpec[] = prepared.originalAttackers.map(
+    (unit, index) => {
+      const col = Math.floor(index / 6);
+      const row = index % 6;
+      const rowsInCol = Math.min(6, prepared.originalAttackers.length - col * 6);
+      return {
+        id: unit.id,
+        archetype: mapStrategicToTacticalArchetype(unit.archetype),
+        x: 185 + col * 36 + (row % 2 === 0 ? 0 : 18),
+        y: distributeY(row, rowsInCol, 130, 410),
+        facing: 0,
+        ...buildUnitTacticalFields(unit, playerTwinRoots),
+      };
+    },
+  );
+
+  const turretCount = prepared.defenderActiveTurrets ?? prepared.defenderTier;
+  const enemyTurrets = buildStaticTurretSpecs(
+    prepared.targetNodeId,
+    turretCount,
+    755,
+    1,
+    Math.PI,
+  );
+  const enemyFleet = buildFleetSpecs(
+    prepared.defenderUnits,
+    665,
+    -34,
+    Math.PI,
+    145,
+    395,
+    enemyTwinRoots,
+  );
+
+  const injectedUnits = buildInjectedSpecs(prepared.injectedUnits, playerTwinRoots);
+
+  return {
+    id: `tactical_${prepared.interventionId}_${prepared.targetNodeId}_t${prepared.targetTurn}`,
+    label: `Intervention: ${prepared.targetNodeName} (Turn ${prepared.targetTurn}, Tier ${prepared.defenderTier})`,
+    seed: prepared.seed,
+    defenderTeam: 'enemy',
+    mapWidth: INTERVENTION_BATTLE_WIDTH,
+    mapHeight: INTERVENTION_BATTLE_HEIGHT,
+    enableObstacles: true,
+    originalDeployment: {
+      player: playerDeployment,
+      enemy: [...enemyTurrets, ...enemyFleet],
+    },
+    injectedUnits,
+  };
+}
+
+/**
  * Translates a Present-day PendingTurnBattle (player attacking OR defending)
  * into a deterministic TacticalBattleRecord.
  */
@@ -195,6 +230,9 @@ export function buildPresentTacticalBattleRecord(
       ? battle.defenderUnits
       : [...battle.attackerUnits, ...battle.injectedUnits];
 
+    const playerTwinRoots = computeTwinRoots(playerUnits);
+    const enemyTwinRoots = computeTwinRoots(enemyUnits);
+
     return {
       id: `intercept_${battle.id}_${battle.nodeId}_t${battle.turn}`,
       label: `Turn ${battle.turn} Deep Space Intercept: ${battle.nodeName}`,
@@ -202,15 +240,24 @@ export function buildPresentTacticalBattleRecord(
       defenderTeam: 'enemy',
       mapWidth: INTERVENTION_BATTLE_WIDTH,
       mapHeight: INTERVENTION_BATTLE_HEIGHT,
+      enableObstacles: false,
       originalDeployment: {
-        player: buildFleetSpecs(playerUnits, 185, 36, 0, 130, 410),
-        enemy: buildFleetSpecs(enemyUnits, 775, -36, Math.PI, 130, 410),
+        player: buildFleetSpecs(playerUnits, 185, 36, 0, 130, 410, playerTwinRoots),
+        enemy: buildFleetSpecs(enemyUnits, 775, -36, Math.PI, 130, 410, enemyTwinRoots),
       },
       injectedUnits: [],
     };
   }
 
+  const turretCount = battle.defenderActiveTurrets ?? battle.defenderTier;
+
   if (playerIsAttacker) {
+    const playerTwinRoots = computeTwinRoots([
+      ...battle.attackerUnits,
+      ...battle.injectedUnits,
+    ]);
+    const enemyTwinRoots = computeTwinRoots(battle.defenderUnits);
+
     const playerDeployment = buildFleetSpecs(
       battle.attackerUnits,
       185,
@@ -218,10 +265,11 @@ export function buildPresentTacticalBattleRecord(
       0,
       130,
       410,
+      playerTwinRoots,
     );
     const enemyTurrets = buildStaticTurretSpecs(
       battle.nodeId,
-      battle.defenderTier,
+      turretCount,
       755,
       1,
       Math.PI,
@@ -233,16 +281,9 @@ export function buildPresentTacticalBattleRecord(
       Math.PI,
       145,
       395,
+      enemyTwinRoots,
     );
-    const injectedUnits: InjectedUnitSpec[] = battle.injectedUnits.map(
-      (unit, index) => ({
-        id: unit.id,
-        archetype: mapStrategicToTacticalArchetype(unit.archetype),
-        entryEdge: 'left',
-        y: distributeY(index, battle.injectedUnits.length, 140, 400),
-        unmoored: Boolean(unit.unmoored),
-      }),
-    );
+    const injectedUnits = buildInjectedSpecs(battle.injectedUnits, playerTwinRoots);
 
     return {
       id: `present_${battle.id}_${battle.nodeId}_t${battle.turn}`,
@@ -251,6 +292,7 @@ export function buildPresentTacticalBattleRecord(
       defenderTeam: 'enemy',
       mapWidth: INTERVENTION_BATTLE_WIDTH,
       mapHeight: INTERVENTION_BATTLE_HEIGHT,
+      enableObstacles: true,
       originalDeployment: {
         player: playerDeployment,
         enemy: [...enemyTurrets, ...enemyFleet],
@@ -260,9 +302,15 @@ export function buildPresentTacticalBattleRecord(
   }
 
   // Player is defending against a Rival attack.
+  const playerTwinRoots = computeTwinRoots(battle.defenderUnits);
+  const enemyTwinRoots = computeTwinRoots([
+    ...battle.attackerUnits,
+    ...battle.injectedUnits,
+  ]);
+
   const playerTurrets = buildStaticTurretSpecs(
     battle.nodeId,
-    battle.defenderTier,
+    turretCount,
     205,
     -1,
     0,
@@ -274,6 +322,7 @@ export function buildPresentTacticalBattleRecord(
     0,
     145,
     395,
+    playerTwinRoots,
   );
   const enemyAttackers = buildFleetSpecs(
     [...battle.attackerUnits, ...battle.injectedUnits],
@@ -282,6 +331,7 @@ export function buildPresentTacticalBattleRecord(
     Math.PI,
     130,
     410,
+    enemyTwinRoots,
   );
 
   return {
@@ -291,6 +341,7 @@ export function buildPresentTacticalBattleRecord(
     defenderTeam: 'player',
     mapWidth: INTERVENTION_BATTLE_WIDTH,
     mapHeight: INTERVENTION_BATTLE_HEIGHT,
+    enableObstacles: true,
     originalDeployment: {
       player: [...playerTurrets, ...playerFleet],
       enemy: enemyAttackers,
@@ -307,6 +358,7 @@ export function buildPresentTacticalOutcomeOverride(
   battle: PendingTurnBattle,
   outcome: BattleOutcome,
 ): TacticalOutcomeOverride {
+  const playerIsAttacker = battle.attackerOwner === 'player';
   const expectedAttackerIds = [
     ...battle.attackerUnits.map((u) => u.id),
     ...battle.injectedUnits.map((u) => u.id),
@@ -317,6 +369,14 @@ export function buildPresentTacticalOutcomeOverride(
     winner: outcome.winner,
     survivingPlayerUnitIds: [...outcome.survivingPlayerUnitIds],
     survivingEnemyUnitIds: [...outcome.survivingEnemyUnitIds],
+    unitHpRatios: { ...outcome.survivingUnitHpRatios },
+    ...(!battle.isIntercept
+      ? {
+          survivingTurretCount: playerIsAttacker
+            ? outcome.survivingEnemyTurrets
+            : outcome.survivingPlayerTurrets,
+        }
+      : {}),
     expectedAttackerIds,
     expectedDefenderIds,
     expectedDefenderTier: battle.defenderTier,
@@ -341,6 +401,8 @@ export function buildTacticalOutcomeOverride(
     winner: outcome.winner,
     survivingPlayerUnitIds: [...outcome.survivingPlayerUnitIds],
     survivingEnemyUnitIds: [...outcome.survivingEnemyUnitIds],
+    unitHpRatios: { ...outcome.survivingUnitHpRatios },
+    survivingTurretCount: outcome.survivingEnemyTurrets,
     expectedAttackerIds,
     expectedDefenderIds,
     expectedDefenderTier: prepared.defenderTier,

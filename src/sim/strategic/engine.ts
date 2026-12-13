@@ -1,10 +1,14 @@
-import { DEFAULT_STRATEGIC_CONFIG } from '../../../data/strategicConfig';
+import {
+  DEFAULT_STRATEGIC_CONFIG,
+  DEFAULT_STRUCTURES,
+} from '../../../data/strategicConfig';
 import {
   DEFAULT_RNG_SEED,
   hashSpatialTemporalSeed,
   normalizeSeed,
 } from '../rng';
 import {
+  getNodeEffectiveStaticPower,
   resolveBattleStub,
   resolveBattleWithTacticalOutcome,
   sumFleetPower,
@@ -21,6 +25,7 @@ import {
   cloneTacticalOutcomeOverride,
   cloneTemporalDebt,
   cloneTimeWaveRecord,
+  cloneTurnIntelSnapshot,
   cloneTurnRecord,
   cloneUnit,
   cloneUnits,
@@ -29,6 +34,8 @@ import { runMinorFactionTurn } from './minorAi';
 import { planRivalTurn } from './rivalAi';
 import type {
   ActionResult,
+  BackwardResourceTransferRequest,
+  BackwardTransferCostBreakdown,
   BattleInput,
   BattleOverrideRecord,
   BattleRecord,
@@ -38,6 +45,7 @@ import type {
   EligibleInterventionTarget,
   FactionId,
   FactionProfileConfig,
+  ForwardProjectionRequest,
   GrandfatherParadoxEvent,
   HistoricalActionSpec,
   HistoricalCommandCostBreakdown,
@@ -55,6 +63,8 @@ import type {
   StrategicConfig,
   StrategicNodeState,
   StrategicState,
+  StructureDefinitionConfig,
+  StructureTypeId,
   TacticalOutcomeOverride,
   TemporalDebtEntry,
   TemporalInterventionRecord,
@@ -64,9 +74,11 @@ import type {
   TimeWaveRecord,
   TimelineRippleSummary,
   TurnCommand,
+  TurnIntelSnapshot,
   TurnRecord,
   TurnResolutionStepResult,
   TurnRippleTrace,
+  UnitArchetypeConfig,
   UnitArchetypeId,
   UnitInstance,
   WaveNodeImpactPreview,
@@ -241,6 +253,58 @@ export function validateStrategicConfig(config: StrategicConfig): void {
   }
 }
 
+function getUnitMetalCost(arch: UnitArchetypeConfig): number {
+  return arch.metalCost ?? arch.alloyCost;
+}
+
+function getUnitCrystalCost(arch: UnitArchetypeConfig): number {
+  return arch.crystalCost ?? 0;
+}
+
+function getStructureDefinitions(
+  config: StrategicConfig,
+): Record<StructureTypeId, StructureDefinitionConfig> {
+  return (
+    config.structureDefinitions ??
+    DEFAULT_STRATEGIC_CONFIG.structureDefinitions ??
+    DEFAULT_STRUCTURES
+  );
+}
+
+function syncEconomyMirrors(state: StrategicState): void {
+  state.alloy = state.metal;
+  state.rivalAlloy = state.rivalMetal;
+  state.chronoCharge = state.chronium;
+}
+
+function recomputeNodeDerivedStats(
+  node: StrategicNodeState,
+  config: StrategicConfig,
+): void {
+  const defs = getStructureDefinitions(config);
+  let metalBonus = 0;
+  let crystalBonus = 0;
+  let defenseBonus = 0;
+  for (const sId of node.structures) {
+    const def = defs[sId];
+    if (!def) continue;
+    metalBonus += def.metalIncomeBonus ?? 0;
+    crystalBonus += def.crystalIncomeBonus ?? 0;
+    defenseBonus += def.defenseTierBonus ?? 0;
+  }
+  node.metalIncome = node.baseMetalIncome + metalBonus;
+  node.alloyIncome = node.metalIncome;
+  node.crystalIncome = node.baseCrystalIncome + crystalBonus;
+  const baseTier = node.baseDefenseTier ?? node.defenseTier;
+  node.baseDefenseTier = baseTier;
+  node.defenseTier = Math.min(
+    config.maxDefenseTier,
+    baseTier + defenseBonus,
+  ) as DefenseTier;
+  node.isChronoRelay = node.structures.includes('time_gate');
+  node.hasChronoscope = node.structures.includes('chronoscope');
+}
+
 function createInitialState(
   config: StrategicConfig,
   seed: number,
@@ -266,8 +330,9 @@ function createInitialState(
     const fleet: UnitInstance[] = [];
     for (const archetypeId of initialArchetypes) {
       const arch = config.unitArchetypes[archetypeId];
+      const unitId = `unit_${nextUnitSeq}`;
       fleet.push({
-        id: `unit_${nextUnitSeq}`,
+        id: unitId,
         archetype: arch.id,
         owner: nodeCfg.owner,
         power: arch.power,
@@ -275,11 +340,19 @@ function createInitialState(
         createdTurn: 1,
         movedThisTurn: false,
         unmoored: false,
+        lineageRootId: unitId,
       });
       nextUnitSeq += 1;
     }
 
-    nodes[nodeCfg.id] = {
+    const structures: StructureTypeId[] = [...(nodeCfg.initialStructures ?? [])];
+    if (nodeCfg.isChronoRelay && !structures.includes('time_gate')) {
+      structures.push('time_gate');
+    }
+    const baseMetalIncome = nodeCfg.metalIncome ?? nodeCfg.alloyIncome;
+    const baseCrystalIncome = nodeCfg.crystalIncome ?? 0;
+
+    const nodeState: StrategicNodeState = {
       id: nodeCfg.id,
       name: nodeName,
       neighbors: [...nodeCfg.neighbors],
@@ -288,22 +361,70 @@ function createInitialState(
       isChronoRelay: Boolean(nodeCfg.isChronoRelay),
       isAnchored: false,
       paradoxStunTurns: 0,
+      baseDefenseTier: nodeCfg.defenseTier,
       defenseTier: nodeCfg.defenseTier,
-      alloyIncome: nodeCfg.alloyIncome,
+      baseMetalIncome,
+      baseCrystalIncome,
+      metalIncome: baseMetalIncome,
+      crystalIncome: baseCrystalIncome,
+      alloyIncome: baseMetalIncome,
       chronoIncome: nodeCfg.chronoIncome,
+      structures,
       fleet,
       productionQueue: [],
       minorTurnsHeld: 0,
     };
+    recomputeNodeDerivedStats(nodeState, config);
+    nodeState.activeTurrets = nodeState.defenseTier;
+    nodes[nodeCfg.id] = nodeState;
     nodeOrder.push(nodeCfg.id);
   }
 
-  return {
+  // Respect legacy spreads `{ ...DEFAULT_STRATEGIC_CONFIG, startingAlloy: X }` cleanly.
+  const startingMetal =
+    config.startingMetal !== undefined &&
+    !(
+      config.startingAlloy !== DEFAULT_STRATEGIC_CONFIG.startingAlloy &&
+      config.startingMetal === DEFAULT_STRATEGIC_CONFIG.startingMetal
+    )
+      ? config.startingMetal
+      : config.startingAlloy;
+
+  const startingRivalAlloyFallback = config.startingRivalAlloy ?? startingMetal;
+  const startingRivalMetal =
+    config.startingRivalMetal !== undefined &&
+    !(
+      config.startingRivalAlloy !==
+        DEFAULT_STRATEGIC_CONFIG.startingRivalAlloy &&
+      config.startingRivalMetal === DEFAULT_STRATEGIC_CONFIG.startingRivalMetal
+    )
+      ? config.startingRivalMetal
+      : startingRivalAlloyFallback;
+
+  const startingChronium =
+    config.startingChronium !== undefined &&
+    !(
+      config.startingChronoCharge !==
+        DEFAULT_STRATEGIC_CONFIG.startingChronoCharge &&
+      config.startingChronium === DEFAULT_STRATEGIC_CONFIG.startingChronium
+    )
+      ? config.startingChronium
+      : config.startingChronoCharge;
+
+  const startingCrystal = config.startingCrystal ?? 0;
+  const startingRivalCrystal = config.startingRivalCrystal ?? 0;
+
+  const state: StrategicState = {
     turn: 1,
     playerFaction,
-    alloy: config.startingAlloy,
-    rivalAlloy: config.startingRivalAlloy ?? config.startingAlloy,
-    chronoCharge: config.startingChronoCharge,
+    alloy: startingMetal,
+    metal: startingMetal,
+    crystal: startingCrystal,
+    rivalAlloy: startingRivalMetal,
+    rivalMetal: startingRivalMetal,
+    rivalCrystal: startingRivalCrystal,
+    chronoCharge: startingChronium,
+    chronium: startingChronium,
     chronoIncomePenaltyTurns: 0,
     temporalDebts: [],
     matchStatus: 'ongoing',
@@ -314,6 +435,9 @@ function createInitialState(
     nextUnitSeq,
     nextOrderSeq: 1,
   };
+  syncTemporalReachBonus(state, config);
+  syncEconomyMirrors(state);
+  return state;
 }
 
 function applyCommandToState(
@@ -359,15 +483,26 @@ function applyCommandToState(
         };
       }
       const arch = config.unitArchetypes[command.archetype];
-      if (state.alloy < arch.alloyCost) {
+      const metalCost = getUnitMetalCost(arch);
+      const crystalCost = getUnitCrystalCost(arch);
+      if (state.metal < metalCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_ALLOY',
-          message: `Need ${arch.alloyCost} Alloy to produce ${arch.name}, have ${state.alloy}.`,
+          message: `Need ${metalCost} Metal to produce ${arch.name}, have ${state.metal}.`,
+        };
+      }
+      if (state.crystal < crystalCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_CRYSTAL',
+          message: `Need ${crystalCost} Crystal to produce ${arch.name}, have ${state.crystal}.`,
         };
       }
 
-      state.alloy -= arch.alloyCost;
+      state.metal -= metalCost;
+      state.crystal -= crystalCost;
+      syncEconomyMirrors(state);
       const histId = command.historicalCommandId;
       if (arch.buildTurns <= 0) {
         const spawnedId = histId
@@ -385,6 +520,7 @@ function applyCommandToState(
           createdTurn: state.turn,
           movedThisTurn: false,
           unmoored: false,
+          lineageRootId: spawnedId,
         };
         node.fleet.push(unit);
         return { ok: true, spawnedUnit: cloneUnit(unit) };
@@ -396,12 +532,118 @@ function applyCommandToState(
       }
       const job: ProductionJob = {
         id: jobId,
+        kind: 'unit',
         archetype: arch.id,
         owner: 'player',
         turnsRemaining: arch.buildTurns,
         totalTurns: arch.buildTurns,
-        costPaid: arch.alloyCost,
+        costPaid: metalCost,
+        metalCostPaid: metalCost,
+        crystalCostPaid: crystalCost,
         ...(histId ? { resultUnitId: `unit_${histId}` } : {}),
+      };
+      node.productionQueue.push(job);
+      return { ok: true, queuedJob: cloneProductionJob(job) };
+    }
+
+    case 'produce_structure': {
+      const node = state.nodes[command.nodeId];
+      if (!node) {
+        return {
+          ok: false,
+          error: 'NODE_NOT_FOUND',
+          message: `Node "${command.nodeId}" does not exist.`,
+        };
+      }
+      if (node.owner !== 'player') {
+        return {
+          ok: false,
+          error: 'NOT_PLAYER_NODE',
+          message: `Node "${command.nodeId}" is not owned by the player.`,
+        };
+      }
+      if (node.productionQueue.length >= config.maxProductionQueuePerNode) {
+        return {
+          ok: false,
+          error: 'PRODUCTION_QUEUE_FULL',
+          message: `${node.name} production queue is full (${config.maxProductionQueuePerNode} max).`,
+        };
+      }
+
+      const defs = getStructureDefinitions(config);
+      const def = defs[command.structureId];
+      if (!def) {
+        return {
+          ok: false,
+          error: 'STRUCTURE_LIMIT_REACHED',
+          message: `Unknown structure "${command.structureId}".`,
+        };
+      }
+      if (
+        def.requiresTimeGate &&
+        !node.structures.includes('time_gate') &&
+        !node.isChronoRelay
+      ) {
+        return {
+          ok: false,
+          error: 'TIME_GATE_REQUIRED',
+          message: `${def.name} requires a completed Time Gate at ${node.name}.`,
+        };
+      }
+
+      const builtCount = node.structures.filter((s) => s === def.id).length;
+      const queuedCount = node.productionQueue.filter(
+        (j) => j.kind === 'structure' && j.structureId === def.id,
+      ).length;
+      if (builtCount + queuedCount >= def.maxPerNode) {
+        return {
+          ok: false,
+          error: 'STRUCTURE_LIMIT_REACHED',
+          message: `${node.name} has reached the limit of ${def.maxPerNode} ${def.name}(s).`,
+        };
+      }
+
+      if (state.metal < def.metalCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_ALLOY',
+          message: `Need ${def.metalCost} Metal to construct ${def.name}, have ${state.metal}.`,
+        };
+      }
+      if (state.crystal < def.crystalCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_CRYSTAL',
+          message: `Need ${def.crystalCost} Crystal to construct ${def.name}, have ${state.crystal}.`,
+        };
+      }
+
+      state.metal -= def.metalCost;
+      state.crystal -= def.crystalCost;
+      syncEconomyMirrors(state);
+
+      if (def.buildTurns <= 0) {
+        node.structures.push(def.id);
+        recomputeNodeDerivedStats(node, config);
+        syncTemporalReachBonus(state, config);
+        return { ok: true };
+      }
+
+      const histId = command.historicalCommandId;
+      const jobId = histId ? `job_${histId}` : `job_${state.nextOrderSeq}`;
+      if (!histId) {
+        state.nextOrderSeq += 1;
+      }
+      const job: ProductionJob = {
+        id: jobId,
+        kind: 'structure',
+        structureId: def.id,
+        owner: 'player',
+        turnsRemaining: def.buildTurns,
+        totalTurns: def.buildTurns,
+        costPaid: def.metalCost,
+        metalCostPaid: def.metalCost,
+        crystalCostPaid: def.crystalCost,
       };
       node.productionQueue.push(job);
       return { ok: true, queuedJob: cloneProductionJob(job) };
@@ -433,7 +675,9 @@ function applyCommandToState(
       }
       const [removed] = node.productionQueue.splice(idx, 1);
       if (removed) {
-        state.alloy += removed.costPaid;
+        state.metal += removed.metalCostPaid ?? removed.costPaid;
+        state.crystal += removed.crystalCostPaid ?? 0;
+        syncEconomyMirrors(state);
       }
       return { ok: true };
     }
@@ -552,23 +796,24 @@ function applyCommandToState(
           message: `${node.name} already has an active Chronal Anchor.`,
         };
       }
-      if (state.alloy < command.alloyCost) {
+      if (state.metal < command.alloyCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_ALLOY',
-          message: `Need ${command.alloyCost} Alloy to deploy Chronal Anchor, have ${state.alloy}.`,
+          message: `Need ${command.alloyCost} Metal to deploy Chronal Anchor, have ${state.metal}.`,
         };
       }
-      if (state.chronoCharge < command.chronoCost) {
+      if (state.chronium < command.chronoCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_CHRONO_CHARGE',
-          message: `Need ${command.chronoCost} Chrono-Charge to deploy Chronal Anchor, have ${state.chronoCharge}.`,
+          message: `Need ${command.chronoCost} Chronium to deploy Chronal Anchor, have ${state.chronium}.`,
         };
       }
 
-      state.alloy -= command.alloyCost;
-      state.chronoCharge -= command.chronoCost;
+      state.metal -= command.alloyCost;
+      state.chronium -= command.chronoCost;
+      syncEconomyMirrors(state);
       node.isAnchored = true;
       return { ok: true };
     }
@@ -618,15 +863,16 @@ function applyCommandToState(
 
       const arch = config.unitArchetypes[command.archetype];
       const borrowCost = arch.borrowChronoCost ?? Math.max(4, arch.mass * 4);
-      if (state.chronoCharge < borrowCost) {
+      if (state.chronium < borrowCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_CHRONO_CHARGE',
-          message: `Need ${borrowCost} Chrono-Charge to borrow ${arch.name}, have ${state.chronoCharge}.`,
+          message: `Need ${borrowCost} Chronium to borrow ${arch.name}, have ${state.chronium}.`,
         };
       }
 
-      state.chronoCharge -= borrowCost;
+      state.chronium -= borrowCost;
+      syncEconomyMirrors(state);
       const debtId = `debt_${state.nextOrderSeq}`;
       state.nextOrderSeq += 1;
       const unitId = `unit_${state.nextUnitSeq}`;
@@ -643,6 +889,7 @@ function applyCommandToState(
         unmoored: false,
         isBorrowed: true,
         borrowedDebtId: debtId,
+        lineageRootId: unitId,
       };
       node.fleet.push(unit);
 
@@ -728,11 +975,11 @@ function applyCommandToState(
     }
 
     case 'temporal_departure': {
-      if (state.chronoCharge < command.chronoCost) {
+      if (state.chronium < command.chronoCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_CHRONO_CHARGE',
-          message: `Need ${command.chronoCost} Chrono-Charge for departure, have ${state.chronoCharge}.`,
+          message: `Need ${command.chronoCost} Chronium for departure, have ${state.chronium}.`,
         };
       }
 
@@ -783,7 +1030,8 @@ function applyCommandToState(
         };
       }
 
-      state.chronoCharge -= command.chronoCost;
+      state.chronium -= command.chronoCost;
+      syncEconomyMirrors(state);
       for (const nodeId of state.nodeOrder) {
         const node = state.nodes[nodeId];
         if (!node || node.owner !== 'player') {
@@ -825,37 +1073,42 @@ function applyCommandToState(
           message: `${node.name} already houses an active Deep-Time Chronoscope.`,
         };
       }
-      if (state.alloy < command.alloyCost) {
+      if (state.metal < command.alloyCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_ALLOY',
-          message: `Need ${command.alloyCost} Alloy to build Chronoscope, have ${state.alloy}.`,
+          message: `Need ${command.alloyCost} Metal to build Chronoscope, have ${state.metal}.`,
         };
       }
-      if (state.chronoCharge < command.chronoCost) {
+      if (state.chronium < command.chronoCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_CHRONO_CHARGE',
-          message: `Need ${command.chronoCost} Chrono-Charge to build Chronoscope, have ${state.chronoCharge}.`,
+          message: `Need ${command.chronoCost} Chronium to build Chronoscope, have ${state.chronium}.`,
         };
       }
 
-      state.alloy -= command.alloyCost;
-      state.chronoCharge -= command.chronoCost;
-      node.hasChronoscope = true;
+      state.metal -= command.alloyCost;
+      state.chronium -= command.chronoCost;
+      if (!node.structures.includes('chronoscope')) {
+        node.structures.push('chronoscope');
+      }
+      recomputeNodeDerivedStats(node, config);
       syncTemporalReachBonus(state, config);
+      syncEconomyMirrors(state);
       return { ok: true };
     }
 
     case 'temporal_edit_cost': {
-      if (state.chronoCharge < command.chronoCost) {
+      if (state.chronium < command.chronoCost) {
         return {
           ok: false,
           error: 'INSUFFICIENT_CHRONO_CHARGE',
-          message: `Need ${command.chronoCost} Chrono-Charge for temporal edit, have ${state.chronoCharge}.`,
+          message: `Need ${command.chronoCost} Chronium for temporal edit, have ${state.chronium}.`,
         };
       }
-      state.chronoCharge -= command.chronoCost;
+      state.chronium -= command.chronoCost;
+      syncEconomyMirrors(state);
       return { ok: true };
     }
 
@@ -868,11 +1121,18 @@ function applyCommandToState(
           message: `Relay node "${command.nodeId}" does not exist.`,
         };
       }
-      if (node.owner !== 'player' || !node.isChronoRelay) {
+      if (node.owner !== 'player') {
         return {
           ok: false,
-          error: 'NOT_CHRONO_RELAY',
-          message: `${node.name} must be a player-controlled Chrono Relay to recall units.`,
+          error: 'NOT_PLAYER_NODE',
+          message: `${node.name} must be player-controlled to project units forward.`,
+        };
+      }
+      if (!node.structures.includes('time_gate') && !node.isChronoRelay) {
+        return {
+          ok: false,
+          error: 'TIME_GATE_REQUIRED',
+          message: `${node.name} requires an active Time Gate to project units forward.`,
         };
       }
       const recallSet = new Set(command.unitIds);
@@ -880,13 +1140,14 @@ function applyCommandToState(
         (u) =>
           u.owner === 'player' &&
           recallSet.has(u.id) &&
-          u.projectedFromTurn !== undefined,
+          !u.movedThisTurn &&
+          !u.unmoored,
       ).length;
       if (foundCount !== recallSet.size) {
         return {
           ok: false,
           error: 'INVALID_UNIT_SELECTION',
-          message: 'One or more recalling anachronistic units were not stationed at the Chrono Relay.',
+          message: 'One or more projecting units were not idle and stationed at the Time Gate.',
         };
       }
       node.fleet = node.fleet.filter((u) => !recallSet.has(u.id));
@@ -894,14 +1155,17 @@ function applyCommandToState(
     }
 
     case 'temporal_recall_arrival': {
-      if (state.chronoCharge < command.chronoCost) {
-        return {
-          ok: false,
-          error: 'INSUFFICIENT_CHRONO_CHARGE',
-          message: `Need ${command.chronoCost} Chrono-Charge for forward recall, have ${state.chronoCharge}.`,
-        };
+      if (!command.paidInPresent) {
+        if (state.chronium < command.chronoCost) {
+          return {
+            ok: false,
+            error: 'INSUFFICIENT_CHRONO_CHARGE',
+            message: `Need ${command.chronoCost} Chronium for forward recall, have ${state.chronium}.`,
+          };
+        }
+        state.chronium -= command.chronoCost;
+        syncEconomyMirrors(state);
       }
-      state.chronoCharge -= command.chronoCost;
       const arrivalNode = findPlayerArrivalNode(state, command.fallbackNodeId);
       if (!arrivalNode) {
         return {
@@ -929,6 +1193,42 @@ function applyCommandToState(
       }
       return { ok: true };
     }
+
+    case 'temporal_resource_departure': {
+      if (state.metal < command.metalSent) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_ALLOY',
+          message: `Need ${command.metalSent} Metal for backward resource transfer, have ${state.metal}.`,
+        };
+      }
+      if (state.crystal < command.crystalSent) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_CRYSTAL',
+          message: `Need ${command.crystalSent} Crystal for backward resource transfer, have ${state.crystal}.`,
+        };
+      }
+      if (state.chronium < command.chronoCost) {
+        return {
+          ok: false,
+          error: 'INSUFFICIENT_CHRONO_CHARGE',
+          message: `Need ${command.chronoCost} Chronium for backward resource transfer, have ${state.chronium}.`,
+        };
+      }
+      state.metal -= command.metalSent;
+      state.crystal -= command.crystalSent;
+      state.chronium -= command.chronoCost;
+      syncEconomyMirrors(state);
+      return { ok: true };
+    }
+
+    case 'temporal_resource_arrival': {
+      state.metal += command.metalReceived;
+      state.crystal += command.crystalReceived;
+      syncEconomyMirrors(state);
+      return { ok: true };
+    }
   }
 }
 
@@ -937,6 +1237,7 @@ function recomputeUnitEffectivePower(
   config: StrategicConfig,
 ): void {
   const basePower = config.unitArchetypes[unit.archetype].power;
+  const hpMult = unit.hpRatio ?? 1;
   const unmooredMult = unit.unmoored
     ? (config.unmooredStatMultiplier ?? 0.65)
     : 1;
@@ -948,14 +1249,20 @@ function recomputeUnitEffectivePower(
   const driftPenalty =
     driftStacks * (config.chronalDriftPenaltyPerTurn ?? 0.1);
   const driftMult = Math.max(0.2, 1 - driftPenalty);
-  unit.power = Math.max(1, Math.round(basePower * unmooredMult * driftMult));
+  unit.power = Math.max(
+    1,
+    Math.round(basePower * hpMult * unmooredMult * driftMult),
+  );
 }
 
 function syncTemporalReachBonus(
   state: StrategicState,
   config: StrategicConfig,
 ): void {
-  const perNode = config.chronoscopeReachBonus ?? 4;
+  const perNode =
+    getStructureDefinitions(config).chronoscope?.temporalReachBonus ??
+    config.chronoscopeReachBonus ??
+    4;
   let count = 0;
   for (const nodeId of state.nodeOrder) {
     const node = state.nodes[nodeId];
@@ -1057,6 +1364,7 @@ function applyDownstreamCommandsForTurn(
   for (const cmd of commands) {
     if (
       cmd.type === 'produce_unit' ||
+      cmd.type === 'produce_structure' ||
       cmd.type === 'cancel_production' ||
       cmd.type === 'deploy_anchor' ||
       cmd.type === 'upgrade_chronoscope' ||
@@ -1078,24 +1386,29 @@ function applyDownstreamCommandsForTurn(
     }
 
     if (cmd.type === 'temporal_edit_cost') {
-      if (state.chronoCharge < cmd.chronoCost) {
+      if (state.chronium < cmd.chronoCost) {
         disruptions.push({
           turn,
           commandType: cmd.type,
           status: 'clamped',
-          reason: `Chrono-Charge shortfall for historical edit on Turn ${turn} (${state.chronoCharge} < ${cmd.chronoCost}); clamped to 0.`,
+          reason: `Chronium shortfall for historical edit on Turn ${turn} (${state.chronium} < ${cmd.chronoCost}); clamped to 0.`,
         });
-        state.chronoCharge = 0;
+        state.chronium = 0;
       } else {
-        state.chronoCharge -= cmd.chronoCost;
+        state.chronium -= cmd.chronoCost;
       }
+      syncEconomyMirrors(state);
       keptCommands.push(cloneCommand(cmd));
       continue;
     }
 
     if (cmd.type === 'temporal_recall_departure') {
       const node = state.nodes[cmd.nodeId];
-      if (!node || node.owner !== 'player' || !node.isChronoRelay) {
+      if (
+        !node ||
+        node.owner !== 'player' ||
+        (!node.structures.includes('time_gate') && !node.isChronoRelay)
+      ) {
         for (const uid of cmd.unitIds) {
           missingRecallUnitKeys?.add(`${cmd.recallId}:${uid}`);
         }
@@ -1104,14 +1417,19 @@ function applyDownstreamCommandsForTurn(
           commandType: cmd.type,
           nodeId: cmd.nodeId,
           status: 'skipped',
-          reason: `Chrono Relay "${cmd.nodeId}" was no longer player-controlled on Turn ${turn}.`,
+          reason: `Time Gate "${cmd.nodeId}" was no longer active/player-controlled on Turn ${turn}.`,
         });
         continue;
       }
       const recallSet = new Set(cmd.unitIds);
       const departedIds = new Set<string>();
       for (const u of node.fleet) {
-        if (u.owner === 'player' && recallSet.has(u.id)) {
+        if (
+          u.owner === 'player' &&
+          recallSet.has(u.id) &&
+          !u.movedThisTurn &&
+          !u.unmoored
+        ) {
           departedIds.add(u.id);
         }
       }
@@ -1135,17 +1453,20 @@ function applyDownstreamCommandsForTurn(
     }
 
     if (cmd.type === 'temporal_recall_arrival') {
-      if (state.chronoCharge < cmd.chronoCost) {
-        disruptions.push({
-          turn,
-          commandType: cmd.type,
-          nodeId: cmd.fallbackNodeId,
-          status: 'clamped',
-          reason: `Chrono-Charge shortfall for forward recall on Turn ${turn}; clamped to 0.`,
-        });
-        state.chronoCharge = 0;
-      } else {
-        state.chronoCharge -= cmd.chronoCost;
+      if (!cmd.paidInPresent) {
+        if (state.chronium < cmd.chronoCost) {
+          disruptions.push({
+            turn,
+            commandType: cmd.type,
+            nodeId: cmd.fallbackNodeId,
+            status: 'clamped',
+            reason: `Chronium shortfall for forward recall on Turn ${turn}; clamped to 0.`,
+          });
+          state.chronium = 0;
+        } else {
+          state.chronium -= cmd.chronoCost;
+        }
+        syncEconomyMirrors(state);
       }
       const arrivalNode = findPlayerArrivalNode(state, cmd.fallbackNodeId);
       if (arrivalNode) {
@@ -1169,6 +1490,47 @@ function applyDownstreamCommandsForTurn(
           recomputeUnitEffectivePower(arrived, config);
           arrivalNode.fleet.push(arrived);
         }
+      }
+      keptCommands.push(cloneCommand(cmd));
+      continue;
+    }
+
+    if (cmd.type === 'temporal_resource_arrival') {
+      state.metal += cmd.metalReceived;
+      state.crystal += cmd.crystalReceived;
+      syncEconomyMirrors(state);
+      keptCommands.push(cloneCommand(cmd));
+      continue;
+    }
+
+    if (cmd.type === 'temporal_resource_departure') {
+      const clampedParts: string[] = [];
+      if (state.metal < cmd.metalSent) {
+        clampedParts.push(`Metal (${state.metal} < ${cmd.metalSent})`);
+        state.metal = 0;
+      } else {
+        state.metal -= cmd.metalSent;
+      }
+      if (state.crystal < cmd.crystalSent) {
+        clampedParts.push(`Crystal (${state.crystal} < ${cmd.crystalSent})`);
+        state.crystal = 0;
+      } else {
+        state.crystal -= cmd.crystalSent;
+      }
+      if (state.chronium < cmd.chronoCost) {
+        clampedParts.push(`Chronium (${state.chronium} < ${cmd.chronoCost})`);
+        state.chronium = 0;
+      } else {
+        state.chronium -= cmd.chronoCost;
+      }
+      syncEconomyMirrors(state);
+      if (clampedParts.length > 0) {
+        disruptions.push({
+          turn,
+          commandType: cmd.type,
+          status: 'clamped',
+          reason: `Shortfall for backward resource transfer on Turn ${turn} (${clampedParts.join(', ')}); clamped to 0.`,
+        });
       }
       keptCommands.push(cloneCommand(cmd));
       continue;
@@ -1302,36 +1664,65 @@ function applyDownstreamCommandsForTurn(
     }
 
     // temporal_departure: never aborts the timeline; clamps Chrono deficit and marks missing origins Unmoored.
-    if (state.chronoCharge < cmd.chronoCost) {
+    if (state.chronium < cmd.chronoCost) {
       disruptions.push({
         turn,
         commandType: cmd.type,
         nodeId: cmd.targetNodeId,
         status: 'clamped',
-        reason: `Chrono-Charge shortfall on Turn ${turn} (${state.chronoCharge} < ${cmd.chronoCost}); clamped to 0.`,
+        reason: `Chronium shortfall on Turn ${turn} (${state.chronium} < ${cmd.chronoCost}); clamped to 0.`,
       });
-      state.chronoCharge = 0;
+      state.chronium = 0;
     } else {
-      state.chronoCharge -= cmd.chronoCost;
+      state.chronium -= cmd.chronoCost;
     }
+    syncEconomyMirrors(state);
 
     const departingSet = new Set(cmd.consumedUnitIds);
     const locatedIds = new Set<string>();
-    for (const nodeId of state.nodeOrder) {
-      const node = state.nodes[nodeId];
-      if (!node || node.owner !== 'player') continue;
-      for (const unit of node.fleet) {
-        if (
-          unit.owner === 'player' &&
-          departingSet.has(unit.id) &&
-          !unit.movedThisTurn &&
-          !unit.unmoored
-        ) {
-          locatedIds.add(unit.id);
+    if (cmd.isZeroHop) {
+      const targetNode = state.nodes[cmd.targetNodeId];
+      const gateOk =
+        config.requireTimeGateForJump === false ||
+        Boolean(
+          targetNode &&
+            (targetNode.structures.includes('time_gate') ||
+              targetNode.isChronoRelay),
+        );
+      if (targetNode && targetNode.owner === 'player' && gateOk) {
+        for (const unit of targetNode.fleet) {
+          if (
+            unit.owner === 'player' &&
+            departingSet.has(unit.id) &&
+            !unit.movedThisTurn &&
+            !unit.unmoored
+          ) {
+            locatedIds.add(unit.id);
+          }
+        }
+        if (locatedIds.size > 0) {
+          targetNode.fleet = targetNode.fleet.filter(
+            (u) => !locatedIds.has(u.id),
+          );
         }
       }
-      if (locatedIds.size > 0) {
-        node.fleet = node.fleet.filter((u) => !locatedIds.has(u.id));
+    } else {
+      for (const nodeId of state.nodeOrder) {
+        const node = state.nodes[nodeId];
+        if (!node || node.owner !== 'player') continue;
+        for (const unit of node.fleet) {
+          if (
+            unit.owner === 'player' &&
+            departingSet.has(unit.id) &&
+            !unit.movedThisTurn &&
+            !unit.unmoored
+          ) {
+            locatedIds.add(unit.id);
+          }
+        }
+        if (locatedIds.size > 0) {
+          node.fleet = node.fleet.filter((u) => !locatedIds.has(u.id));
+        }
       }
     }
 
@@ -1464,20 +1855,38 @@ function buildAttackerGroupsForNode(
 function applyBattleRecordToNode(
   node: StrategicNodeState,
   battleRecord: BattleRecord,
+  config: StrategicConfig,
 ): void {
   if (battleRecord.winner === battleRecord.attackerOwner) {
     node.owner = battleRecord.attackerOwner;
+    node.baseDefenseTier = 1;
     node.defenseTier = 1;
+    node.activeTurrets = 1;
     node.minorTurnsHeld = 0;
     node.isAnchored = false;
-    if (node.hasChronoscope) {
-      node.hasChronoscope = false;
-    }
+    node.hasChronoscope = false;
+    node.isChronoRelay = false;
+    // Strip fragile temporal & orbital defense structures on capture; preserve basic resource extractors.
+    // Legacy sandbox maps (requireTimeGateForJump === false) preserve static map Chrono Relays.
+    const preserveStaticRelay = config.requireTimeGateForJump === false;
+    node.structures = node.structures.filter(
+      (s) =>
+        s === 'metal_extractor' ||
+        s === 'crystal_refinery' ||
+        (preserveStaticRelay && s === 'time_gate'),
+    );
+    recomputeNodeDerivedStats(node, config);
     node.paradoxStunTurns = 0;
     node.productionQueue = [];
     node.fleet = cloneUnits(battleRecord.survivingAttackers);
   } else {
     node.fleet = cloneUnits(battleRecord.survivingDefenders);
+    if (battleRecord.survivingDefenderTurrets !== undefined) {
+      node.activeTurrets = Math.max(
+        0,
+        Math.min(node.defenseTier, battleRecord.survivingDefenderTurrets),
+      );
+    }
   }
 }
 
@@ -1521,9 +1930,85 @@ function evaluateMatchStatus(
   return 'ongoing';
 }
 
+export function computeTurnIntelSnapshot(
+  state: StrategicState,
+  battlesForTurn: readonly BattleRecord[],
+  prevIntel?: TurnIntelSnapshot,
+): TurnIntelSnapshot {
+  const intel: TurnIntelSnapshot = {};
+  const visibleNodeIds = new Set<string>();
+
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    if (!node) continue;
+    if (node.owner === 'player') {
+      visibleNodeIds.add(nodeId);
+      continue;
+    }
+    if (node.neighbors.some((nId) => state.nodes[nId]?.owner === 'player')) {
+      visibleNodeIds.add(nodeId);
+    }
+  }
+
+  for (const atk of state.pendingAttacks) {
+    if (atk.attackerOwner === 'player') {
+      visibleNodeIds.add(atk.fromNodeId);
+      visibleNodeIds.add(atk.targetNodeId);
+    }
+  }
+
+  for (const battle of battlesForTurn) {
+    if (
+      !battle.isIntercept &&
+      (battle.attackerOwner === 'player' || battle.defenderOwner === 'player')
+    ) {
+      visibleNodeIds.add(battle.nodeId);
+    }
+  }
+
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    if (!node) continue;
+    if (visibleNodeIds.has(nodeId)) {
+      intel[nodeId] = {
+        nodeId,
+        visibility: 'visible',
+        lastKnownOwner: node.owner,
+        lastKnownDefenseTier: node.defenseTier,
+        lastKnownStructures: [...node.structures],
+        lastSeenTurn: state.turn,
+      };
+    } else {
+      const prev = prevIntel?.[nodeId];
+      if (prev) {
+        intel[nodeId] = {
+          nodeId,
+          visibility: 'fogged',
+          lastKnownOwner: prev.lastKnownOwner,
+          lastKnownDefenseTier: prev.lastKnownDefenseTier,
+          lastKnownStructures: [...prev.lastKnownStructures],
+          lastSeenTurn: prev.lastSeenTurn,
+        };
+      } else {
+        intel[nodeId] = {
+          nodeId,
+          visibility: 'fogged',
+          lastKnownOwner: node.owner,
+          lastKnownDefenseTier: node.defenseTier,
+          lastKnownStructures: [...node.structures],
+          lastSeenTurn: 0,
+        };
+      }
+    }
+  }
+
+  return intel;
+}
+
 function finalizeTurnEndPostBattles(
   state: StrategicState,
   config: StrategicConfig,
+  contestedNodeIds: ReadonlySet<string> = new Set<string>(),
 ): void {
   state.pendingAttacks = [];
 
@@ -1542,47 +2027,82 @@ function finalizeTurnEndPostBattles(
     activeJob.turnsRemaining -= 1;
     if (activeJob.turnsRemaining <= 0) {
       node.productionQueue.shift();
-      const arch = config.unitArchetypes[activeJob.archetype];
-      const unitId = activeJob.resultUnitId ?? `unit_${state.nextUnitSeq}`;
-      if (!activeJob.resultUnitId) {
-        state.nextUnitSeq += 1;
+      if (activeJob.kind === 'structure' && activeJob.structureId) {
+        const defs = getStructureDefinitions(config);
+        const def = defs[activeJob.structureId];
+        const builtCount = node.structures.filter(
+          (s) => s === activeJob.structureId,
+        ).length;
+        if (def && builtCount < def.maxPerNode) {
+          const prevTier = node.defenseTier;
+          node.structures.push(def.id);
+          recomputeNodeDerivedStats(node, config);
+          const tierDelta = node.defenseTier - prevTier;
+          if (tierDelta > 0) {
+            node.activeTurrets = Math.min(
+              node.defenseTier,
+              (node.activeTurrets ?? prevTier) + tierDelta,
+            );
+          }
+        }
+      } else if (activeJob.archetype) {
+        const arch = config.unitArchetypes[activeJob.archetype];
+        const unitId = activeJob.resultUnitId ?? `unit_${state.nextUnitSeq}`;
+        if (!activeJob.resultUnitId) {
+          state.nextUnitSeq += 1;
+        }
+        node.fleet.push({
+          id: unitId,
+          archetype: arch.id,
+          owner: node.owner,
+          power: arch.power,
+          mass: arch.mass,
+          createdTurn: state.turn + 1,
+          movedThisTurn: false,
+          unmoored: false,
+          lineageRootId: unitId,
+        });
       }
-      node.fleet.push({
-        id: unitId,
-        archetype: arch.id,
-        owner: node.owner,
-        power: arch.power,
-        mass: arch.mass,
-        createdTurn: state.turn + 1,
-        movedThisTurn: false,
-        unmoored: false,
-      });
     }
   }
 
   // Phase 3: Minor Faction turtling AI.
   runMinorFactionTurn(state, config);
 
-  // Phase 4: End-of-turn resource income for Player & Rival (with Paradox Chrono penalty).
-  let playerAlloyGain = 0;
-  let playerChronoGain = 0;
+  // Phase 4: End-of-turn resource income for Player & Rival (with Paradox Chronium penalty).
+  const defs = getStructureDefinitions(config);
+  let playerMetalGain = 0;
+  let playerCrystalGain = 0;
+  let playerChroniumGain = config.baseChroniumIncome ?? 0;
+  let rivalMetalGain = 0;
+  let rivalCrystalGain = 0;
   for (const nodeId of state.nodeOrder) {
     const node = state.nodes[nodeId];
     if (!node) continue;
+    const spireBonus = node.structures.reduce(
+      (sum, sId) => sum + (defs[sId]?.chroniumIncomeBonus ?? 0),
+      0,
+    );
     if (node.owner === 'player') {
-      playerAlloyGain += node.alloyIncome;
-      playerChronoGain += node.chronoIncome;
+      playerMetalGain += node.metalIncome;
+      playerCrystalGain += node.crystalIncome;
+      playerChroniumGain += node.chronoIncome + spireBonus;
     } else if (node.owner === 'rival') {
-      state.rivalAlloy += node.alloyIncome;
+      rivalMetalGain += node.metalIncome;
+      rivalCrystalGain += node.crystalIncome;
     }
   }
-  state.alloy += playerAlloyGain;
+  state.metal += playerMetalGain;
+  state.crystal += playerCrystalGain;
+  state.rivalMetal += rivalMetalGain;
+  state.rivalCrystal += rivalCrystalGain;
   if (state.chronoIncomePenaltyTurns > 0) {
-    state.chronoCharge += Math.floor(playerChronoGain * 0.5);
+    state.chronium += Math.floor(playerChroniumGain * 0.5);
     state.chronoIncomePenaltyTurns -= 1;
   } else {
-    state.chronoCharge += playerChronoGain;
+    state.chronium += playerChroniumGain;
   }
+  syncEconomyMirrors(state);
 
   // Phase 5: Cure Unmoored / Chronal Drift at idle Chrono Relays; accumulate Chronal Drift on anachronistic jumpers elsewhere.
   for (const nodeId of state.nodeOrder) {
@@ -1635,11 +2155,37 @@ function finalizeTurnEndPostBattles(
         (u) => u.id !== debt.borrowedUnitId && u.borrowedDebtId !== debt.id,
       );
     }
-    state.chronoCharge = 0;
+    state.chronium = 0;
     state.chronoIncomePenaltyTurns = 2;
+    syncEconomyMirrors(state);
     const originNode = state.nodes[debt.originNodeId];
     if (originNode && originNode.owner === 'player') {
       originNode.paradoxStunTurns = Math.max(originNode.paradoxStunTurns, 1);
+    }
+  }
+
+  // Phase 5.8: End-of-turn Passive Friendly Repair & Orbital Turret recovery on uncontested owned nodes.
+  const repairRate = config.passiveShipRepairPerTurn ?? 0.35;
+  for (const nodeId of state.nodeOrder) {
+    const node = state.nodes[nodeId];
+    if (!node || node.owner === 'neutral' || contestedNodeIds.has(nodeId)) {
+      continue;
+    }
+    const currentTurrets = node.activeTurrets ?? node.defenseTier;
+    if (currentTurrets < node.defenseTier) {
+      node.activeTurrets = Math.min(node.defenseTier, currentTurrets + 1);
+    }
+    for (const unit of node.fleet) {
+      if (unit.owner !== node.owner) continue;
+      if ((unit.hpRatio ?? 1) < 1) {
+        const nextHp = Number(((unit.hpRatio ?? 1) + repairRate).toFixed(3));
+        if (nextHp >= 1) {
+          delete unit.hpRatio;
+        } else {
+          unit.hpRatio = nextHp;
+        }
+        recomputeUnitEffectivePower(unit, config);
+      }
     }
   }
 
@@ -1711,9 +2257,13 @@ function isDownstreamPlayerBattleUnchanged(
   oldBattle: BattleRecord | undefined,
   group: AttackerGroup,
   node: StrategicNodeState,
+  config: StrategicConfig,
 ): boolean {
   if (!oldBattle) return false;
   if (oldBattle.defenderTierBefore !== node.defenseTier) return false;
+  if (oldBattle.defenderStaticPower !== getNodeEffectiveStaticPower(node, config)) {
+    return false;
+  }
 
   const oldAttackers = [...oldBattle.attackerUnits, ...oldBattle.injectedUnits]
     .map((u) => `${u.id}:${u.power}`)
@@ -2014,6 +2564,8 @@ function stepTurnResolution(
         continue;
       }
 
+      const defenderActiveTurrets = node.activeTurrets ?? node.defenseTier;
+      const defenderStaticPower = getNodeEffectiveStaticPower(node, config);
       const battleInput: BattleInput = {
         turn: resolution.completedTurn,
         nodeId,
@@ -2022,7 +2574,8 @@ function stepTurnResolution(
         injectedUnits: group.injectedUnits,
         defenderOwner: node.owner,
         defenderTier: node.defenseTier,
-        defenderStaticPower: config.defenseTierPower[node.defenseTier],
+        defenderActiveTurrets,
+        defenderStaticPower,
         defenderUnits: node.fleet,
       };
 
@@ -2049,7 +2602,7 @@ function stepTurnResolution(
               b.attackerOwner === group.attackerOwner &&
               b.defenderOwner === node.owner,
           );
-          if (!isDownstreamPlayerBattleUnchanged(oldBattle, group, node)) {
+          if (!isDownstreamPlayerBattleUnchanged(oldBattle, group, node, config)) {
             const autoResolvePreview = resolveBattleStub(battleInput);
             const cascadePending: PendingCascadeBattle = {
               id: `cascade_t${resolution.completedTurn}_${nodeId}_${group.attackerOwner}`,
@@ -2059,7 +2612,8 @@ function stepTurnResolution(
               attackerOwner: group.attackerOwner,
               defenderOwner: node.owner,
               defenderTier: node.defenseTier,
-              defenderStaticPower: config.defenseTierPower[node.defenseTier],
+              defenderActiveTurrets,
+              defenderStaticPower,
               attackerUnits: cloneUnits(group.attackerUnits),
               injectedUnits: cloneUnits(group.injectedUnits),
               defenderUnits: cloneUnits(node.fleet),
@@ -2086,7 +2640,8 @@ function stepTurnResolution(
             attackerOwner: group.attackerOwner,
             defenderOwner: node.owner,
             defenderTier: node.defenseTier,
-            defenderStaticPower: config.defenseTierPower[node.defenseTier],
+            defenderActiveTurrets,
+            defenderStaticPower,
             attackerUnits: cloneUnits(group.attackerUnits),
             injectedUnits: cloneUnits(group.injectedUnits),
             defenderUnits: cloneUnits(node.fleet),
@@ -2107,14 +2662,20 @@ function stepTurnResolution(
         : resolveBattleStub(battleInput);
 
       resolution.battles.push(battleRecord);
-      applyBattleRecordToNode(node, battleRecord);
+      applyBattleRecordToNode(node, battleRecord, config);
     }
 
     resolution.nodeIndex += 1;
     resolution.nodeGroupsPrepared = false;
   }
 
-  finalizeTurnEndPostBattles(state, config);
+  const contestedNodeIds = new Set<string>();
+  for (const b of resolution.battles) {
+    if (!b.isIntercept) {
+      contestedNodeIds.add(b.nodeId);
+    }
+  }
+  finalizeTurnEndPostBattles(state, config, contestedNodeIds);
   return null;
 }
 
@@ -2141,6 +2702,7 @@ function computeProductionSpendAlloy(
   endTurn: number,
   config: StrategicConfig,
 ): { alloySpend: number; chronoSpend: number } {
+  const defs = getStructureDefinitions(config);
   let alloySpend = 0;
   let chronoSpend = 0;
   for (let t = startTurn; t <= endTurn; t += 1) {
@@ -2148,7 +2710,9 @@ function computeProductionSpendAlloy(
     if (!rec) continue;
     for (const cmd of rec.commands) {
       if (cmd.type === 'produce_unit') {
-        alloySpend += config.unitArchetypes[cmd.archetype].alloyCost;
+        alloySpend += getUnitMetalCost(config.unitArchetypes[cmd.archetype]);
+      } else if (cmd.type === 'produce_structure') {
+        alloySpend += defs[cmd.structureId]?.metalCost ?? 0;
       } else if (cmd.type === 'cancel_production') {
         // Approximate using startSnapshot or queue lookup? Better: track exact cost via net diff if needed.
         // We can read the job costPaid from pre-command simulation if needed, or inspect state:
@@ -2167,7 +2731,9 @@ function computePassiveIncomeSum(
   presentState: StrategicState,
   targetTurn: number,
   presentTurn: number,
+  config: StrategicConfig,
 ): { alloy: number; chrono: number } {
+  const defs = getStructureDefinitions(config);
   let alloy = 0;
   let chrono = 0;
   for (let t = targetTurn; t < presentTurn; t += 1) {
@@ -2176,11 +2742,16 @@ function computePassiveIncomeSum(
         ? records.get(t + 1)?.startSnapshot
         : presentState;
     if (!postTurnState) continue;
+    chrono += config.baseChroniumIncome ?? 0;
     for (const nodeId of postTurnState.nodeOrder) {
       const node = postTurnState.nodes[nodeId];
       if (node && node.owner === 'player') {
-        alloy += node.alloyIncome;
-        chrono += node.chronoIncome;
+        const spireBonus = node.structures.reduce(
+          (sum, sId) => sum + (defs[sId]?.chroniumIncomeBonus ?? 0),
+          0,
+        );
+        alloy += node.metalIncome;
+        chrono += node.chronoIncome + spireBonus;
       }
     }
   }
@@ -2379,12 +2950,14 @@ function buildDetailedRippleSummary(
     beforePresent,
     targetTurn,
     presentTurn,
+    config,
   );
   const incomeAfter = computePassiveIncomeSum(
     candidateRecords,
     afterPresent,
     targetTurn,
     presentTurn,
+    config,
   );
   const passiveAlloyGainDelta = incomeAfter.alloy - incomeBefore.alloy;
   const passiveChronoGainDelta = incomeAfter.chrono - incomeBefore.chrono;
@@ -2458,6 +3031,7 @@ export class StrategicTimelineEngine {
       interventions: [],
       battleOverrides: [],
       battles: [],
+      playerIntel: computeTurnIntelSnapshot(initial, [], undefined),
       crystallized: false,
     });
     this.nextInterventionSeq = 1;
@@ -2696,6 +3270,160 @@ export class StrategicTimelineEngine {
     return simState;
   }
 
+  public getTurnSnapshot(turn: number): StrategicState {
+    const currentTurn = this.presentState.turn;
+    if (turn >= currentTurn) {
+      return this.getPresentState();
+    }
+    const clamped = Math.max(1, turn);
+    const rec = this.turnRecords.get(clamped);
+    return rec ? cloneState(rec.startSnapshot) : this.getPresentState();
+  }
+
+  public getNodeVisibility(
+    turn: number = this.presentState.turn,
+  ): TurnIntelSnapshot {
+    const currentTurn = this.presentState.turn;
+    const clamped = Math.max(1, Math.min(currentTurn, turn));
+    if (clamped === currentTurn) {
+      const rec = this.turnRecords.get(currentTurn);
+      const prevIntel =
+        currentTurn > 1
+          ? this.turnRecords.get(currentTurn - 1)?.playerIntel
+          : undefined;
+      return computeTurnIntelSnapshot(
+        this.getPresentState(),
+        rec?.battles ?? [],
+        prevIntel,
+      );
+    }
+
+    if (this.isTurnUnderWaveProjection(clamped)) {
+      const upstreamWaves = this.activeWaves.filter(
+        (w) => w.currentCrestTurn <= clamped,
+      );
+      const minCrest = Math.min(...upstreamWaves.map((w) => w.currentCrestTurn));
+      const startRec = this.turnRecords.get(minCrest);
+      if (startRec) {
+        const missingRecallKeys = new Set<string>();
+        const simState = cloneState(startRec.startSnapshot);
+        let rollingIntel =
+          minCrest > 1
+            ? this.turnRecords.get(minCrest - 1)?.playerIntel
+            : undefined;
+
+        for (let t = minCrest; t < clamped; t += 1) {
+          const rec = this.turnRecords.get(t);
+          if (!rec) break;
+          applyReinforceInterventionsForTurn(simState, rec.interventions);
+          applyDownstreamCommandsForTurn(
+            simState,
+            rec.commands,
+            t,
+            this.config,
+            missingRecallKeys,
+          );
+          const preBattle = cloneState(simState);
+          planRivalTurn(simState, this.config);
+          const pendingIntercepts = extractHeadOnIntercepts(simState);
+          const resolution: ActiveTurnResolution = {
+            completedTurn: t,
+            simState,
+            interventionsForTurn: rec.interventions,
+            battleOverridesForTurn: rec.battleOverrides ?? [],
+            newBattleOverrides: [],
+            pendingIntercepts,
+            activeInterceptSpec: null,
+            nodeIndex: 0,
+            nodeGroupsPrepared: false,
+            remainingGroups: [],
+            currentPendingBattle: null,
+            battles: [],
+          };
+          stepTurnResolution(resolution, this.config, { interactive: false });
+          rollingIntel = computeTurnIntelSnapshot(
+            preBattle,
+            resolution.battles,
+            rollingIntel,
+          );
+        }
+
+        const targetRec = this.turnRecords.get(clamped);
+        if (targetRec) {
+          applyReinforceInterventionsForTurn(simState, targetRec.interventions);
+          applyDownstreamCommandsForTurn(
+            simState,
+            targetRec.commands,
+            clamped,
+            this.config,
+            missingRecallKeys,
+          );
+          return computeTurnIntelSnapshot(
+            simState,
+            targetRec.battles,
+            rollingIntel,
+          );
+        }
+      }
+    }
+
+    const rec = this.turnRecords.get(clamped);
+    if (rec?.playerIntel) {
+      return cloneTurnIntelSnapshot(rec.playerIntel);
+    }
+    const prevIntel =
+      clamped > 1 ? this.turnRecords.get(clamped - 1)?.playerIntel : undefined;
+    const rawState = this.isTurnMutable(clamped)
+      ? this.getTurnPlanningState(clamped)
+      : this.getTurnSnapshot(clamped);
+    return computeTurnIntelSnapshot(rawState, rec?.battles ?? [], prevIntel);
+  }
+
+  public getPlayerTurnView(turn: number): {
+    state: StrategicState;
+    intel: TurnIntelSnapshot;
+  } {
+    const currentTurn = this.presentState.turn;
+    const clamped = Math.max(1, Math.min(currentTurn, turn));
+    const state =
+      clamped === currentTurn
+        ? this.getPresentState()
+        : this.isTurnMutable(clamped)
+          ? this.getTurnPlanningState(clamped)
+          : this.getTurnSnapshot(clamped);
+
+    const intel = this.getNodeVisibility(clamped);
+
+    for (const nodeId of state.nodeOrder) {
+      const node = state.nodes[nodeId];
+      const intelRecord = intel[nodeId];
+      if (!node || !intelRecord) continue;
+      if (intelRecord.visibility === 'fogged') {
+        node.fleet = [];
+        node.productionQueue = [];
+        node.maskedFleet = true;
+        node.owner = intelRecord.lastKnownOwner;
+        node.defenseTier = intelRecord.lastKnownDefenseTier;
+        node.activeTurrets = intelRecord.lastKnownDefenseTier;
+        node.structures = [...intelRecord.lastKnownStructures];
+      }
+    }
+
+    state.pendingAttacks = state.pendingAttacks.filter((atk) => {
+      if (atk.attackerOwner === 'player') {
+        return true;
+      }
+      const fromVisible = intel[atk.fromNodeId]?.visibility === 'visible';
+      const toVisible = intel[atk.targetNodeId]?.visibility === 'visible';
+      return fromVisible || toVisible;
+    });
+
+    return {
+      state,
+      intel,
+    };
+  }
+
   /**
    * Projects what the Present state would look like if all active in-flight Time Waves
    * reached the Present right now via deterministic auto-resolve.
@@ -2857,6 +3585,38 @@ export class StrategicTimelineEngine {
     return {
       ok: true,
       ...(result.spawnedUnit ? { unit: result.spawnedUnit } : {}),
+      ...(result.queuedJob ? { job: result.queuedJob } : {}),
+      state: cloneState(this.presentState),
+    };
+  }
+
+  public queueStructureProduction(
+    nodeId: string,
+    structureId: StructureTypeId,
+  ): ActionResult<{
+    job?: ProductionJob;
+    state: StrategicState;
+  }> {
+    const guard = this.guardPlayerCommand();
+    if (guard && !guard.ok) return guard;
+
+    const command: TurnCommand = {
+      type: 'produce_structure',
+      nodeId,
+      structureId,
+    };
+    const result = applyCommandToState(this.presentState, command, this.config);
+    if (!result.ok) {
+      return result;
+    }
+
+    const currentRecord = this.turnRecords.get(this.presentState.turn);
+    if (currentRecord) {
+      currentRecord.commands.push(command);
+    }
+
+    return {
+      ok: true,
       ...(result.queuedJob ? { job: result.queuedJob } : {}),
       state: cloneState(this.presentState),
     };
@@ -3088,6 +3848,8 @@ export class StrategicTimelineEngine {
     let actionMass = 1;
     let historicalAlloyCost = 0;
     let historicalAlloyRefund = 0;
+    let historicalCrystalCost = 0;
+    let historicalCrystalRefund = 0;
     let rawChrono = 1;
     let focusNodeId: string | undefined;
     let anchorDiscountApplied = false;
@@ -3127,16 +3889,109 @@ export class StrategicTimelineEngine {
           };
         }
         const arch = this.config.unitArchetypes[spec.archetype];
-        if (planningState.alloy < arch.alloyCost) {
+        const metalCost = getUnitMetalCost(arch);
+        const crystalCost = getUnitCrystalCost(arch);
+        if (planningState.metal < metalCost) {
           return {
             ok: false,
             error: 'INSUFFICIENT_ALLOY',
-            message: `Turn ${targetTurn} local Alloy insufficient: need ${arch.alloyCost}A for ${arch.name}, had ${planningState.alloy}A.`,
+            message: `Turn ${targetTurn} local Metal insufficient: need ${metalCost}M for ${arch.name}, had ${planningState.metal}M.`,
+          };
+        }
+        if (planningState.crystal < crystalCost) {
+          return {
+            ok: false,
+            error: 'INSUFFICIENT_CRYSTAL',
+            message: `Turn ${targetTurn} local Crystal insufficient: need ${crystalCost}C for ${arch.name}, had ${planningState.crystal}C.`,
           };
         }
         focusNodeId = node.id;
         actionMass = arch.mass;
-        historicalAlloyCost = arch.alloyCost;
+        historicalAlloyCost = metalCost;
+        historicalCrystalCost = crystalCost;
+        const rate = this.config.historicalProduceChronoPerMass ?? 2;
+        rawChrono = actionMass * turnsBack * rate;
+        if (node.isAnchored) {
+          anchorDiscountApplied = true;
+        }
+        break;
+      }
+
+      case 'produce_structure': {
+        const node = planningState.nodes[spec.nodeId];
+        if (!node) {
+          return {
+            ok: false,
+            error: 'NODE_NOT_FOUND',
+            message: `Node "${spec.nodeId}" does not exist.`,
+          };
+        }
+        if (node.owner !== 'player') {
+          return {
+            ok: false,
+            error: 'NOT_PLAYER_NODE',
+            message: `${node.name} was not player-controlled on Turn ${targetTurn}.`,
+          };
+        }
+        if (node.productionQueue.length >= this.config.maxProductionQueuePerNode) {
+          return {
+            ok: false,
+            error: 'PRODUCTION_QUEUE_FULL',
+            message: `${node.name} production queue on Turn ${targetTurn} is full (${this.config.maxProductionQueuePerNode} max).`,
+          };
+        }
+        const defs = getStructureDefinitions(this.config);
+        const def = defs[spec.structureId];
+        if (!def) {
+          return {
+            ok: false,
+            error: 'STRUCTURE_LIMIT_REACHED',
+            message: `Unknown structure "${spec.structureId}".`,
+          };
+        }
+        if (
+          def.requiresTimeGate &&
+          !node.structures.includes('time_gate') &&
+          !node.isChronoRelay
+        ) {
+          return {
+            ok: false,
+            error: 'TIME_GATE_REQUIRED',
+            message: `${def.name} requires a completed Time Gate at ${node.name} on Turn ${targetTurn}.`,
+          };
+        }
+        const builtCount = node.structures.filter((s) => s === def.id).length;
+        const queuedCount = node.productionQueue.filter(
+          (j) => j.kind === 'structure' && j.structureId === def.id,
+        ).length;
+        if (builtCount + queuedCount >= def.maxPerNode) {
+          return {
+            ok: false,
+            error: 'STRUCTURE_LIMIT_REACHED',
+            message: `${node.name} reached the limit of ${def.maxPerNode} ${def.name}(s) on Turn ${targetTurn}.`,
+          };
+        }
+        if (planningState.metal < def.metalCost) {
+          return {
+            ok: false,
+            error: 'INSUFFICIENT_ALLOY',
+            message: `Turn ${targetTurn} local Metal insufficient: need ${def.metalCost}M for ${def.name}, had ${planningState.metal}M.`,
+          };
+        }
+        if (planningState.crystal < def.crystalCost) {
+          return {
+            ok: false,
+            error: 'INSUFFICIENT_CRYSTAL',
+            message: `Turn ${targetTurn} local Crystal insufficient: need ${def.crystalCost}C for ${def.name}, had ${planningState.crystal}C.`,
+          };
+        }
+        focusNodeId = node.id;
+        actionMass = Math.max(
+          1,
+          Math.ceil((def.metalCost + def.crystalCost) / 30),
+        );
+        historicalAlloyCost = def.metalCost;
+        historicalCrystalCost = def.crystalCost;
         const rate = this.config.historicalProduceChronoPerMass ?? 2;
         rawChrono = actionMass * turnsBack * rate;
         if (node.isAnchored) {
@@ -3171,7 +4026,8 @@ export class StrategicTimelineEngine {
         }
         focusNodeId = node.id;
         actionMass = 1;
-        historicalAlloyRefund = job.costPaid;
+        historicalAlloyRefund = job.metalCostPaid ?? job.costPaid;
+        historicalCrystalRefund = job.crystalCostPaid ?? 0;
         rawChrono =
           turnsBack * (this.config.historicalCancelBaseChrono ?? 1);
         if (node.isAnchored) {
@@ -3349,6 +4205,8 @@ export class StrategicTimelineEngine {
       actionMass,
       historicalAlloyCost,
       historicalAlloyRefund,
+      historicalCrystalCost,
+      historicalCrystalRefund,
       baseChronoCost,
       depthMultiplier,
       scarCount,
@@ -3416,6 +4274,27 @@ export class StrategicTimelineEngine {
         const nodeName =
           this.presentState.nodes[spec.nodeId]?.name ?? spec.nodeId;
         summary = `T${targetTurn} Queue ${arch.name} @ ${nodeName}`;
+        break;
+      }
+
+      case 'produce_structure': {
+        const defs = getStructureDefinitions(this.config);
+        const def = defs[spec.structureId];
+        const testCmd: TurnCommand = {
+          type: 'produce_structure',
+          nodeId: spec.nodeId,
+          structureId: spec.structureId,
+          historicalCommandId: editId,
+        };
+        executableWithoutUpstreamWave = applyCommandToState(
+          cloneState(unprojectedPreWaveState),
+          testCmd,
+          this.config,
+        ).ok;
+        histCommandToAppend = testCmd;
+        const nodeName =
+          this.presentState.nodes[spec.nodeId]?.name ?? spec.nodeId;
+        summary = `T${targetTurn} Queue ${def?.name ?? spec.structureId} @ ${nodeName}`;
         break;
       }
 
@@ -3512,7 +4391,8 @@ export class StrategicTimelineEngine {
       chronoCost: costCheck.chronoCost,
       description: summary,
     };
-    this.presentState.chronoCharge -= costCheck.chronoCost;
+    this.presentState.chronium -= costCheck.chronoCost;
+    syncEconomyMirrors(this.presentState);
     this.turnRecords.get(currentTurn)!.commands.push(metaCostCmd);
 
     const wave = this.registerWaveForHistoricalEdit(
@@ -3611,6 +4491,7 @@ export class StrategicTimelineEngine {
       targetNodeId: prep.targetNodeId,
       chronoCost: prep.chronoCost,
       consumedUnitIds: [...prep.consumedUnitIds],
+      isZeroHop: true,
     };
 
     const depRes = applyCommandToState(
@@ -3647,22 +4528,23 @@ export class StrategicTimelineEngine {
   }
 
   /**
-   * Slings anachronistic jumpers (`projectedFromTurn !== undefined`) stationed idle at a
-   * controlled past Chrono Relay back to the Present immediately for Chrono-Charge.
+   * Projects idle player units stationed at an active Time Gate on `sourceTurn` forward
+   * to `targetTurn` (`sourceTurn < targetTurn <= presentTurn`) at the same node (requiring
+   * an active player-controlled Time Gate on `targetTurn` as well).
    */
-  public recallUnitsToPresent(
-    sourceTurn: number,
-    relayNodeId: string,
-    unitIds: readonly string[],
+  public projectUnitsForward(
+    request: ForwardProjectionRequest,
   ): ActionResult<{
     chronoCost: number;
     recalledUnits: UnitInstance[];
     wave: TimeWaveRecord;
+    turnState: StrategicState;
     presentState: StrategicState;
   }> {
     const guard = this.guardTemporalAction();
     if (guard && !guard.ok) return guard;
 
+    const { sourceTurn, targetTurn, nodeId, unitIds } = request;
     const currentTurn = this.presentState.turn;
     if (
       !Number.isInteger(sourceTurn) ||
@@ -3686,84 +4568,143 @@ export class StrategicTimelineEngine {
       };
     }
 
+    if (
+      !Number.isInteger(targetTurn) ||
+      targetTurn <= sourceTurn ||
+      targetTurn > currentTurn
+    ) {
+      return {
+        ok: false,
+        error: 'INVALID_TARGET_TURN',
+        message: `Target turn ${targetTurn} must be in [${sourceTurn + 1}, ${currentTurn}].`,
+      };
+    }
+
+    if (targetTurn < currentTurn && !this.isTurnMutable(targetTurn)) {
+      return {
+        ok: false,
+        error: this.isTurnCrystallized(targetTurn)
+          ? 'CRYSTALLIZED_TURN'
+          : 'PAST_EVENT_HORIZON',
+        message: `Target turn ${targetTurn} is outside your mutable Temporal Reach.`,
+      };
+    }
+
     if (unitIds.length === 0 || new Set(unitIds).size !== unitIds.length) {
       return {
         ok: false,
         error: 'INVALID_UNIT_SELECTION',
-        message: 'Select unique anachronistic units at the Chrono Relay to recall.',
+        message: 'Select unique idle units at the Time Gate to project forward.',
       };
     }
 
-    const planningState = this.getTurnPlanningState(sourceTurn);
-    const relayNode = planningState.nodes[relayNodeId];
-    if (!relayNode) {
+    const sourcePlanning = this.getTurnPlanningState(sourceTurn);
+    const sourceNode = sourcePlanning.nodes[nodeId];
+    if (!sourceNode) {
       return {
         ok: false,
         error: 'NODE_NOT_FOUND',
-        message: `Node "${relayNodeId}" does not exist.`,
+        message: `Node "${nodeId}" does not exist.`,
       };
     }
-    if (relayNode.owner !== 'player' || !relayNode.isChronoRelay) {
+    if (sourceNode.owner !== 'player') {
       return {
         ok: false,
-        error: 'NOT_CHRONO_RELAY',
-        message: `${relayNode.name} must be a player-controlled Chrono Relay on Turn ${sourceTurn} to recall units.`,
+        error: 'NOT_PLAYER_NODE',
+        message: `${sourceNode.name} must be player-controlled on Turn ${sourceTurn} to project units forward.`,
+      };
+    }
+    if (
+      !sourceNode.structures.includes('time_gate') &&
+      !sourceNode.isChronoRelay
+    ) {
+      return {
+        ok: false,
+        error: 'TIME_GATE_REQUIRED',
+        message: `${sourceNode.name} requires an active Time Gate on Turn ${sourceTurn} to project units forward.`,
       };
     }
 
-    const recalling: UnitInstance[] = [];
+    const allowLegacyPresentFallback =
+      targetTurn === currentTurn && this.config.requireTimeGateForJump === false;
+    if (!allowLegacyPresentFallback) {
+      const targetPlanning =
+        targetTurn === currentTurn
+          ? this.presentState
+          : this.getTurnPlanningState(targetTurn);
+      const targetNode = targetPlanning.nodes[nodeId];
+      if (!targetNode) {
+        return {
+          ok: false,
+          error: 'NODE_NOT_FOUND',
+          message: `Node "${nodeId}" does not exist.`,
+        };
+      }
+      if (targetNode.owner !== 'player') {
+        return {
+          ok: false,
+          error: 'NOT_PLAYER_NODE',
+          message: `${targetNode.name} must be player-controlled on Turn ${targetTurn} to receive forward-projected units.`,
+        };
+      }
+      if (
+        !targetNode.structures.includes('time_gate') &&
+        !targetNode.isChronoRelay
+      ) {
+        return {
+          ok: false,
+          error: 'TIME_GATE_REQUIRED',
+          message: `${targetNode.name} requires an active Time Gate on Turn ${targetTurn} to receive forward-projected units.`,
+        };
+      }
+    }
+
+    const projecting: UnitInstance[] = [];
     let totalMass = 0;
     for (const uid of unitIds) {
-      const unit = relayNode.fleet.find(
+      const unit = sourceNode.fleet.find(
         (u) => u.id === uid && u.owner === 'player',
       );
       if (!unit) {
         return {
           ok: false,
           error: 'INVALID_UNIT_SELECTION',
-          message: `Unit "${uid}" is not stationed at ${relayNode.name} on Turn ${sourceTurn}.`,
-        };
-      }
-      if (unit.projectedFromTurn === undefined) {
-        return {
-          ok: false,
-          error: 'NOT_ANACHRONISTIC_UNIT',
-          message: `Unit "${uid}" is native to this era and cannot forward-recall (only backward-jumped future units can recall).`,
+          message: `Unit "${uid}" is not stationed at ${sourceNode.name} on Turn ${sourceTurn}.`,
         };
       }
       if (unit.movedThisTurn) {
         return {
           ok: false,
           error: 'UNIT_ALREADY_MOVED',
-          message: `Unit "${uid}" already moved on Turn ${sourceTurn} and cannot recall.`,
+          message: `Unit "${uid}" already moved on Turn ${sourceTurn} and cannot project forward.`,
         };
       }
       if (unit.unmoored) {
         return {
           ok: false,
           error: 'UNIT_UNMOORED',
-          message: `Unit "${uid}" is Chronally Unmoored; hold 1 idle turn at ${relayNode.name} before recalling.`,
+          message: `Unit "${uid}" is Chronally Unmoored; hold 1 idle turn at ${sourceNode.name} before jumping.`,
         };
       }
-      recalling.push(cloneUnit(unit));
+      projecting.push(cloneUnit(unit));
       totalMass += unit.mass;
     }
 
-    const turnsForward = currentTurn - sourceTurn;
+    const turnsForward = targetTurn - sourceTurn;
     const rate = this.config.recallChronoPerMassPerTurn ?? 1;
     const chronoCost = Math.max(1, Math.ceil(totalMass * turnsForward * rate));
-    if (this.presentState.chronoCharge < chronoCost) {
+    if (this.presentState.chronium < chronoCost) {
       return {
         ok: false,
         error: 'INSUFFICIENT_CHRONO_CHARGE',
-        message: `Need ${chronoCost} Chrono-Charge to recall fleet forward ${turnsForward} turns, have ${this.presentState.chronoCharge}.`,
+        message: `Need ${chronoCost} Chronium to project fleet forward ${turnsForward} turns, have ${this.presentState.chronium}.`,
       };
     }
 
     const recallId = `recall_${this.nextHistoricalEditSeq}`;
     this.nextHistoricalEditSeq += 1;
 
-    const preparedArrivalUnits = recalling.map((u) => {
+    const preparedArrivalUnits = projecting.map((u) => {
       const cleaned = cloneUnit(u);
       delete cleaned.chronalDriftTurns;
       cleaned.movedThisTurn = true;
@@ -3771,45 +4712,66 @@ export class StrategicTimelineEngine {
       return cleaned;
     });
 
-    const arrivalCmd: TurnCommand = {
-      type: 'temporal_recall_arrival',
-      recallId,
-      sourceTurn,
-      fallbackNodeId: relayNodeId,
-      chronoCost,
-      recalledUnits: preparedArrivalUnits,
-    };
-
-    const arrivalRes = applyCommandToState(
-      this.presentState,
-      arrivalCmd,
-      this.config,
-    );
-    if (!arrivalRes.ok) {
-      return arrivalRes;
-    }
+    const targetLabel =
+      targetTurn === currentTurn ? 'Present' : `T${targetTurn}`;
+    const summary = `T${sourceTurn} Recall ${projecting.length} ship(s) from ${sourceNode.name} -> ${targetLabel}`;
 
     const sourceRecord = this.turnRecords.get(sourceTurn)!;
+    const departureCmd: TurnCommand = {
+      type: 'temporal_recall_departure',
+      recallId,
+      nodeId,
+      unitIds: [...unitIds],
+    };
     const unprojectedOk = applyCommandToState(
       this.simulateTurnPreBattle(sourceRecord),
-      {
-        type: 'temporal_recall_departure',
-        recallId,
-        nodeId: relayNodeId,
-        unitIds: [...unitIds],
-      },
+      departureCmd,
       this.config,
     ).ok;
 
-    sourceRecord.commands.push({
-      type: 'temporal_recall_departure',
-      recallId,
-      nodeId: relayNodeId,
-      unitIds: [...unitIds],
-    });
-    this.turnRecords.get(currentTurn)!.commands.push(arrivalCmd);
+    if (targetTurn === currentTurn) {
+      const arrivalCmd: TurnCommand = {
+        type: 'temporal_recall_arrival',
+        recallId,
+        sourceTurn,
+        targetTurn: currentTurn,
+        fallbackNodeId: nodeId,
+        chronoCost,
+        recalledUnits: preparedArrivalUnits,
+      };
+      const arrivalRes = applyCommandToState(
+        this.presentState,
+        arrivalCmd,
+        this.config,
+      );
+      if (!arrivalRes.ok) {
+        return arrivalRes;
+      }
+      sourceRecord.commands.push(departureCmd);
+      this.turnRecords.get(currentTurn)!.commands.push(arrivalCmd);
+    } else {
+      this.presentState.chronium -= chronoCost;
+      syncEconomyMirrors(this.presentState);
+      this.turnRecords.get(currentTurn)!.commands.push({
+        type: 'temporal_edit_cost',
+        editId: recallId,
+        targetTurn: sourceTurn,
+        chronoCost,
+        description: summary,
+      });
+      sourceRecord.commands.push(departureCmd);
+      this.turnRecords.get(targetTurn)!.commands.push({
+        type: 'temporal_recall_arrival',
+        recallId,
+        sourceTurn,
+        targetTurn,
+        fallbackNodeId: nodeId,
+        chronoCost,
+        paidInPresent: true,
+        recalledUnits: preparedArrivalUnits,
+      });
+    }
 
-    const summary = `T${sourceTurn} Recall ${recalling.length} ship(s) from ${relayNode.name} -> Present`;
     const wave = this.registerWaveForHistoricalEdit(
       sourceTurn,
       summary,
@@ -3821,6 +4783,202 @@ export class StrategicTimelineEngine {
       chronoCost,
       recalledUnits: cloneUnits(preparedArrivalUnits),
       wave: this.toPublicTimeWaveRecord(wave, currentTurn),
+      turnState: this.getTurnPlanningState(targetTurn),
+      presentState: cloneState(this.presentState),
+    };
+  }
+
+  /**
+   * Slings units stationed idle at a controlled past Time Gate forward to the Present.
+   */
+  public recallUnitsToPresent(
+    sourceTurn: number,
+    relayNodeId: string,
+    unitIds: readonly string[],
+  ): ActionResult<{
+    chronoCost: number;
+    recalledUnits: UnitInstance[];
+    wave: TimeWaveRecord;
+    presentState: StrategicState;
+  }> {
+    return this.projectUnitsForward({
+      sourceTurn,
+      targetTurn: this.presentState.turn,
+      nodeId: relayNodeId,
+      unitIds,
+    });
+  }
+
+  public calculateBackwardTransferCost(
+    targetTurn: number,
+    metal: number,
+    crystal: number,
+  ): ActionResult<BackwardTransferCostBreakdown> {
+    const currentTurn = this.presentState.turn;
+    if (
+      !Number.isInteger(targetTurn) ||
+      targetTurn < 1 ||
+      targetTurn >= currentTurn
+    ) {
+      return {
+        ok: false,
+        error: 'INVALID_TARGET_TURN',
+        message: `Target turn ${targetTurn} must be a past turn in [1, ${currentTurn - 1}].`,
+      };
+    }
+
+    const turnsBack = currentTurn - targetTurn;
+    const reach = this.getPlayerTemporalReach();
+    const targetRecord = this.turnRecords.get(targetTurn);
+    if (turnsBack > reach || !targetRecord) {
+      return {
+        ok: false,
+        error: 'PAST_EVENT_HORIZON',
+        message: `Target turn ${targetTurn} is ${turnsBack} turns back, exceeding your ${reach}-turn Temporal Reach.`,
+      };
+    }
+    if (targetRecord.crystallized) {
+      return {
+        ok: false,
+        error: 'CRYSTALLIZED_TURN',
+        message: `Turn ${targetTurn} has already crystallized into permanent history.`,
+      };
+    }
+
+    if (
+      !Number.isFinite(metal) ||
+      !Number.isFinite(crystal) ||
+      !Number.isInteger(metal) ||
+      !Number.isInteger(crystal) ||
+      metal < 0 ||
+      crystal < 0 ||
+      metal + crystal <= 0
+    ) {
+      return {
+        ok: false,
+        error: 'INVALID_RESOURCE_AMOUNT',
+        message: 'Transfer amounts must be non-negative integers totaling > 0.',
+      };
+    }
+
+    const taxRate = this.config.backwardTransferTaxRate ?? 0.35;
+    const metalReceived = Math.floor(metal * (1 - taxRate));
+    const crystalReceived = Math.floor(crystal * (1 - taxRate));
+    const scarCount = targetRecord.commands.filter(
+      (c) => c.type === 'temporal_resource_arrival',
+    ).length;
+    const scarMultiplier = 1 + scarCount;
+    const rate = this.config.backwardTransferChronoPerVolumePerTurn ?? 0.05;
+    const chronoCost = Math.max(
+      2,
+      Math.ceil((metal + crystal * 1.5) * turnsBack * rate * scarMultiplier),
+    );
+
+    return {
+      ok: true,
+      turnsBack,
+      metalSent: metal,
+      crystalSent: crystal,
+      metalReceived,
+      crystalReceived,
+      taxRate,
+      scarCount,
+      scarMultiplier,
+      chronoCost,
+    };
+  }
+
+  public transferResourcesBackward(
+    request: BackwardResourceTransferRequest,
+  ): ActionResult<{
+    wave: TimeWaveRecord;
+    metalReceived: number;
+    crystalReceived: number;
+    chronoCost: number;
+    turnState: StrategicState;
+    presentState: StrategicState;
+  }> {
+    const guard = this.guardTemporalAction();
+    if (guard && !guard.ok) return guard;
+
+    const costRes = this.calculateBackwardTransferCost(
+      request.targetTurn,
+      request.metal,
+      request.crystal,
+    );
+    if (!costRes.ok) {
+      return costRes;
+    }
+
+    if (this.presentState.metal < costRes.metalSent) {
+      return {
+        ok: false,
+        error: 'INSUFFICIENT_ALLOY',
+        message: `Need ${costRes.metalSent} Metal in Present to transfer backward, have ${this.presentState.metal}.`,
+      };
+    }
+    if (this.presentState.crystal < costRes.crystalSent) {
+      return {
+        ok: false,
+        error: 'INSUFFICIENT_CRYSTAL',
+        message: `Need ${costRes.crystalSent} Crystal in Present to transfer backward, have ${this.presentState.crystal}.`,
+      };
+    }
+    if (this.presentState.chronium < costRes.chronoCost) {
+      return {
+        ok: false,
+        error: 'INSUFFICIENT_CHRONO_CHARGE',
+        message: `Need ${costRes.chronoCost} Chronium to transfer resources to Turn ${request.targetTurn}, have ${this.presentState.chronium}.`,
+      };
+    }
+
+    const currentTurn = this.presentState.turn;
+    const transferId = `xfer_${this.nextHistoricalEditSeq}`;
+    this.nextHistoricalEditSeq += 1;
+
+    const departureCmd: TurnCommand = {
+      type: 'temporal_resource_departure',
+      transferId,
+      targetTurn: request.targetTurn,
+      metalSent: costRes.metalSent,
+      crystalSent: costRes.crystalSent,
+      chronoCost: costRes.chronoCost,
+    };
+    const depRes = applyCommandToState(
+      this.presentState,
+      departureCmd,
+      this.config,
+    );
+    if (!depRes.ok) {
+      return depRes;
+    }
+
+    const arrivalCmd: TurnCommand = {
+      type: 'temporal_resource_arrival',
+      transferId,
+      sourcePresentTurn: currentTurn,
+      metalReceived: costRes.metalReceived,
+      crystalReceived: costRes.crystalReceived,
+    };
+
+    const targetRecord = this.turnRecords.get(request.targetTurn)!;
+    targetRecord.commands.unshift(arrivalCmd);
+    this.turnRecords.get(currentTurn)!.commands.push(departureCmd);
+
+    const summary = `T${request.targetTurn} Transfer +${costRes.metalReceived}M/+${costRes.crystalReceived}C from T${currentTurn}`;
+    const wave = this.registerWaveForHistoricalEdit(
+      request.targetTurn,
+      summary,
+      true,
+    );
+
+    return {
+      ok: true,
+      wave: this.toPublicTimeWaveRecord(wave, currentTurn),
+      metalReceived: costRes.metalReceived,
+      crystalReceived: costRes.crystalReceived,
+      chronoCost: costRes.chronoCost,
+      turnState: this.getTurnPlanningState(request.targetTurn),
       presentState: cloneState(this.presentState),
     };
   }
@@ -4074,6 +5232,9 @@ export class StrategicTimelineEngine {
       injectedUnits: pending.injectedUnits,
       defenderOwner: pending.defenderOwner,
       defenderTier: pending.defenderTier,
+      ...(pending.defenderActiveTurrets !== undefined
+        ? { defenderActiveTurrets: pending.defenderActiveTurrets }
+        : {}),
       defenderStaticPower: pending.defenderStaticPower,
       defenderUnits: pending.defenderUnits,
     };
@@ -4110,7 +5271,7 @@ export class StrategicTimelineEngine {
       );
       resolution.activeInterceptSpec = null;
     } else if (node) {
-      applyBattleRecordToNode(node, battleRecord);
+      applyBattleRecordToNode(node, battleRecord, this.config);
     }
     resolution.currentPendingBattle = null;
 
@@ -4169,6 +5330,17 @@ export class StrategicTimelineEngine {
       ];
     }
 
+    const prevTurnIntel =
+      resolution.completedTurn > 1
+        ? this.turnRecords.get(resolution.completedTurn - 1)?.playerIntel
+        : undefined;
+    const completedPreBattle = this.simulateTurnPreBattle(completedRecord);
+    completedRecord.playerIntel = computeTurnIntelSnapshot(
+      completedPreBattle,
+      completedRecord.battles,
+      prevTurnIntel,
+    );
+
     const defeatMode = this.config.homeworldDefeatMode ?? 'wave_grace';
     if (
       resolution.simState.matchStatus === 'player_defeat' &&
@@ -4190,6 +5362,11 @@ export class StrategicTimelineEngine {
       interventions: [],
       battleOverrides: [],
       battles: [],
+      playerIntel: computeTurnIntelSnapshot(
+        this.presentState,
+        [],
+        completedRecord.playerIntel,
+      ),
       crystallized: false,
     });
 
@@ -4301,6 +5478,18 @@ export class StrategicTimelineEngine {
           }
           task.paradoxOrphans.push(...adapted.orphans);
 
+          const preBattleSnapshot = cloneState(task.simState);
+          const prevIntel =
+            t > 1
+              ? (task.candidateRecords.get(t - 1)?.playerIntel ??
+                this.turnRecords.get(t - 1)?.playerIntel)
+              : undefined;
+          rec.playerIntel = computeTurnIntelSnapshot(
+            preBattleSnapshot,
+            rec.battles,
+            prevIntel,
+          );
+
           planRivalTurn(task.simState, this.config);
           const pendingIntercepts = extractHeadOnIntercepts(task.simState);
 
@@ -4350,6 +5539,16 @@ export class StrategicTimelineEngine {
         }
 
         rec.battles = task.turnResolution.battles.map(cloneBattleRecord);
+        const prevIntel =
+          t > 1
+            ? (task.candidateRecords.get(t - 1)?.playerIntel ??
+              this.turnRecords.get(t - 1)?.playerIntel)
+            : undefined;
+        rec.playerIntel = computeTurnIntelSnapshot(
+          this.simulateTurnPreBattle(rec),
+          rec.battles,
+          prevIntel,
+        );
         if (task.turnResolution.newBattleOverrides.length > 0) {
           const existing = rec.battleOverrides ?? [];
           rec.battleOverrides = [
@@ -4376,6 +5575,17 @@ export class StrategicTimelineEngine {
         const crestRec = this.turnRecords.get(task.targetCrestTurn);
         if (crestRec) {
           crestRec.startSnapshot = cloneState(task.simState);
+          const prevIntel =
+            task.targetCrestTurn > 1
+              ? (task.candidateRecords.get(task.targetCrestTurn - 1)
+                  ?.playerIntel ??
+                this.turnRecords.get(task.targetCrestTurn - 1)?.playerIntel)
+              : undefined;
+          crestRec.playerIntel = computeTurnIntelSnapshot(
+            this.simulateTurnPreBattle(crestRec),
+            crestRec.battles,
+            prevIntel,
+          );
         }
         task.wave.currentCrestTurn = task.targetCrestTurn;
       } else {
@@ -4398,6 +5608,17 @@ export class StrategicTimelineEngine {
           task.disruptionsByTurn.set(presentTurn, presentAdapted.disruptions);
         }
         task.paradoxOrphans.push(...presentAdapted.orphans);
+
+        const prevPresentIntel =
+          presentTurn > 1
+            ? (task.candidateRecords.get(presentTurn - 1)?.playerIntel ??
+              this.turnRecords.get(presentTurn - 1)?.playerIntel)
+            : undefined;
+        presentRec.playerIntel = computeTurnIntelSnapshot(
+          task.simState,
+          presentRec.battles,
+          prevPresentIntel,
+        );
 
         this.presentState = cloneState(task.simState);
         this.lastWaveImpactRipple = this.buildWaveImpactRipple(
@@ -4452,6 +5673,13 @@ export class StrategicTimelineEngine {
     const latestPresentRec = this.turnRecords.get(presentTurn);
     if (latestPresentRec && latestPresentRec.commands.length === 0) {
       latestPresentRec.startSnapshot = cloneState(this.presentState);
+      const prevIntel =
+        presentTurn > 1 ? this.turnRecords.get(presentTurn - 1)?.playerIntel : undefined;
+      latestPresentRec.playerIntel = computeTurnIntelSnapshot(
+        this.presentState,
+        latestPresentRec.battles,
+        prevIntel,
+      );
     }
 
     this.crystallizeExpiredTurns();
@@ -4508,6 +5736,9 @@ export class StrategicTimelineEngine {
       injectedUnits: pending.injectedUnits,
       defenderOwner: pending.defenderOwner,
       defenderTier: pending.defenderTier,
+      ...(pending.defenderActiveTurrets !== undefined
+        ? { defenderActiveTurrets: pending.defenderActiveTurrets }
+        : {}),
       defenderStaticPower: pending.defenderStaticPower,
       defenderUnits: pending.defenderUnits,
     };
@@ -4547,7 +5778,7 @@ export class StrategicTimelineEngine {
       );
       resolution.activeInterceptSpec = null;
     } else if (node) {
-      applyBattleRecordToNode(node, battleRecord);
+      applyBattleRecordToNode(node, battleRecord, this.config);
     }
     resolution.currentPendingBattle = null;
     task.pendingWaveBattle = null;
@@ -4669,6 +5900,17 @@ export class StrategicTimelineEngine {
           message: `0-Hop Chronoport rule: Unit "${unit.id}" is stationed at ${node.name} in the Present and can only chronoport to ${node.name} in the past.`,
         };
       }
+      if (
+        options?.enforceZeroHopOrigin &&
+        this.config.requireTimeGateForJump !== false &&
+        !node.structures.includes('time_gate')
+      ) {
+        return {
+          ok: false,
+          error: 'TIME_GATE_REQUIRED',
+          message: `${node.name} requires an active Time Gate to launch a backward jump.`,
+        };
+      }
       if (unit.movedThisTurn) {
         return {
           ok: false,
@@ -4760,15 +6002,26 @@ export class StrategicTimelineEngine {
       }
 
       const presentNode = this.presentState.nodes[nodeId];
+      const hasPresentGate =
+        this.config.requireTimeGateForJump === false ||
+        Boolean(
+          presentNode &&
+            presentNode.owner === 'player' &&
+            presentNode.structures.includes('time_gate'),
+        );
       const hasSameNodePresentUnits = Boolean(
         presentNode &&
           presentNode.owner === 'player' &&
+          hasPresentGate &&
           presentNode.fleet.some(
             (u) => u.owner === 'player' && !u.movedThisTurn && !u.unmoored,
           ),
       );
 
       if (zeroHopOnly) {
+        if (!hasPresentGate) {
+          continue;
+        }
         if (node.owner !== 'player' && !hasSameNodePresentUnits) {
           continue;
         }
@@ -4915,11 +6168,13 @@ export class StrategicTimelineEngine {
       createdTurn: request.targetTurn,
       movedThisTurn: arrivalMoved,
       unmoored: false,
+      ...(unit.hpRatio !== undefined ? { hpRatio: unit.hpRatio } : {}),
       ...(unit.isBorrowed ? { isBorrowed: true } : {}),
       ...(unit.borrowedDebtId !== undefined
         ? { borrowedDebtId: unit.borrowedDebtId }
         : {}),
       projectedFromTurn: currentTurn,
+      lineageRootId: unit.lineageRootId ?? unit.id,
     }));
 
     const hasHistoricalBattle =
@@ -4947,6 +6202,8 @@ export class StrategicTimelineEngine {
       injectedUnits,
       defenderOwner: targetNode.owner,
       defenderTier: targetNode.defenseTier,
+      defenderActiveTurrets: targetNode.activeTurrets ?? targetNode.defenseTier,
+      defenderStaticPower: getNodeEffectiveStaticPower(targetNode, this.config),
       defenderUnits: cloneUnits(targetNode.fleet),
       hasHistoricalBattle,
       seed: deriveDeterministicBattleSeed(
@@ -5125,6 +6382,16 @@ export class StrategicTimelineEngine {
       }
 
       rec.battles = cascade.turnResolution.battles.map(cloneBattleRecord);
+      const prevIntel =
+        t > 1
+          ? (cascade.candidateRecords.get(t - 1)?.playerIntel ??
+            this.turnRecords.get(t - 1)?.playerIntel)
+          : undefined;
+      rec.playerIntel = computeTurnIntelSnapshot(
+        this.simulateTurnPreBattle(rec),
+        rec.battles,
+        prevIntel,
+      );
       if (cascade.turnResolution.newBattleOverrides.length > 0) {
         const existing = rec.battleOverrides ?? [];
         rec.battleOverrides = [
@@ -5158,6 +6425,16 @@ export class StrategicTimelineEngine {
       cascade.disruptionsByTurn.set(currentTurn, presentAdapted.disruptions);
     }
     cascade.paradoxOrphans.push(...presentAdapted.orphans);
+    const prevPresentIntel =
+      currentTurn > 1
+        ? (cascade.candidateRecords.get(currentTurn - 1)?.playerIntel ??
+          this.turnRecords.get(currentTurn - 1)?.playerIntel)
+        : undefined;
+    presentRec.playerIntel = computeTurnIntelSnapshot(
+      cascade.simState,
+      presentRec.battles,
+      prevPresentIntel,
+    );
 
     const ripple = buildDetailedRippleSummary(
       cascade,
@@ -5223,10 +6500,13 @@ export class StrategicTimelineEngine {
       attackerPower:
         sumFleetPower(prep.originalAttackers) + sumFleetPower(prep.injectedUnits),
       defenderFleetPower: sumFleetPower(prep.defenderUnits),
-      defenderStaticPower: this.config.defenseTierPower[prep.defenderTier],
+      defenderStaticPower:
+        prep.defenderStaticPower ??
+        this.config.defenseTierPower[prep.defenderTier],
       defenderTotalPower:
         sumFleetPower(prep.defenderUnits) +
-        this.config.defenseTierPower[prep.defenderTier],
+        (prep.defenderStaticPower ??
+          this.config.defenseTierPower[prep.defenderTier]),
       winner: 'player',
       survivingAttackers: prep.injectedUnits,
       survivingDefenders: [],
@@ -5367,6 +6647,9 @@ export class StrategicTimelineEngine {
       injectedUnits: pending.injectedUnits,
       defenderOwner: pending.defenderOwner,
       defenderTier: pending.defenderTier,
+      ...(pending.defenderActiveTurrets !== undefined
+        ? { defenderActiveTurrets: pending.defenderActiveTurrets }
+        : {}),
       defenderStaticPower: pending.defenderStaticPower,
       defenderUnits: pending.defenderUnits,
     };
@@ -5406,7 +6689,7 @@ export class StrategicTimelineEngine {
       );
       resolution.activeInterceptSpec = null;
     } else if (node) {
-      applyBattleRecordToNode(node, battleRecord);
+      applyBattleRecordToNode(node, battleRecord, this.config);
     }
     resolution.currentPendingBattle = null;
     cascade.pendingCascadeBattle = null;
@@ -5587,6 +6870,24 @@ export function computeTimelineRipple(
       netAlloyDelta: alloyDelta,
     },
   };
+}
+
+export function getCoexistingTwinUnitIds(
+  fleet: readonly UnitInstance[],
+): Set<string> {
+  const counts = new Map<string, number>();
+  for (const unit of fleet) {
+    const rootId = unit.lineageRootId ?? unit.id;
+    counts.set(rootId, (counts.get(rootId) ?? 0) + 1);
+  }
+  const twins = new Set<string>();
+  for (const unit of fleet) {
+    const rootId = unit.lineageRootId ?? unit.id;
+    if ((counts.get(rootId) ?? 0) >= 2) {
+      twins.add(unit.id);
+    }
+  }
+  return twins;
 }
 
 export function createStrategicGame(

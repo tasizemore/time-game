@@ -355,6 +355,60 @@
         background: #14532d;
       }
 
+      .node-chip[data-fogged='true'] {
+        border-style: dashed;
+        border-color: #64748b;
+        color: #94a3b8;
+        background: #0f172a;
+      }
+
+      .twin-badge {
+        display: inline-block;
+        padding: 1px 5px;
+        font-size: 10px;
+        font-weight: 700;
+        border: 1px solid #facc15;
+        color: #fde047;
+        background: #422006;
+      }
+
+      .dmg-badge {
+        display: inline-block;
+        padding: 1px 5px;
+        font-size: 10px;
+        font-weight: 700;
+        border: 1px solid #f59e0b;
+        color: #fcd34d;
+        background: #451a03;
+      }
+
+      .transfer-box {
+        margin-top: 6px;
+        padding: 8px;
+        border: 1px solid #38bdf8;
+        background: #082032;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .transfer-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .transfer-input {
+        width: 64px;
+        font: inherit;
+        font-size: 12px;
+        padding: 4px 6px;
+        background: #020617;
+        color: #e2e8f0;
+        border: 1px solid #475569;
+      }
+
       .inspector-panel {
         min-height: 420px;
         display: flex;
@@ -576,9 +630,10 @@
             <span id="hud-era" class="era-badge" data-mode="present">
               PRESENT — TURN 1
             </span>
-            <span id="hud-alloy" class="resource-pill">Alloy: 60 (+20/t)</span>
-            <span id="hud-chrono" class="resource-pill">
-              Chrono-Charge: 40 (+15/t)
+            <span id="hud-metal" class="resource-pill">Metal: 60 (+20)</span>
+            <span id="hud-crystal" class="resource-pill">Crystal: 24 (+8)</span>
+            <span id="hud-chronium" class="resource-pill">
+              Chronium: 18 (+5 Present)
             </span>
           </div>
           <div class="btn-group">
@@ -590,6 +645,7 @@
               Return to Present
             </button>
             <button id="btn-end-turn" type="button">End Turn</button>
+            <button id="btn-force-end-turn" type="button">Force End Turn</button>
             <button id="btn-new-match" type="button">New Match</button>
           </div>
         </header>

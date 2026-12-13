@@ -308,6 +308,7 @@ describe('Headless Strategic Timeline Engine', () => {
       config: {
         ...DEFAULT_STRATEGIC_CONFIG,
         startingChronoCharge: 0,
+        baseChroniumIncome: 0,
         nodes: DEFAULT_STRATEGIC_CONFIG.nodes.map((n) =>
           n.id === 'hegemony_home' ? { ...n, chronoIncome: 1 } : n,
         ),

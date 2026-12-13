@@ -2,9 +2,26 @@ import { cloneUnits } from './clone';
 import type {
   BattleInput,
   BattleRecord,
+  StrategicConfig,
+  StrategicNodeState,
   TacticalOutcomeOverride,
   UnitInstance,
 } from './types';
+
+export function getNodeEffectiveStaticPower(
+  node: StrategicNodeState,
+  config: StrategicConfig,
+): number {
+  const tierPower = config.defenseTierPower[node.defenseTier];
+  const turrets = node.activeTurrets ?? node.defenseTier;
+  return node.defenseTier <= 0
+    ? 0
+    : Math.round(
+        tierPower *
+          (Math.max(0, Math.min(node.defenseTier, turrets)) /
+            node.defenseTier),
+      );
+}
 
 export function sumFleetPower(units: readonly UnitInstance[]): number {
   let total = 0;
@@ -51,7 +68,35 @@ function applyWeakestFirstDamage(
     }
   }
 
-  return cloneUnits(units.filter((unit) => !destroyedIds.has(unit.id)));
+  const survivors = cloneUnits(units.filter((unit) => !destroyedIds.has(unit.id)));
+  if (remainingDamage > 0 && survivors.length > 0) {
+    const nextWeakest = sortedByVulnerability.find(
+      (u) => !destroyedIds.has(u.id),
+    );
+    if (nextWeakest) {
+      const survivor = survivors.find((u) => u.id === nextWeakest.id);
+      if (survivor) {
+        const curHp = survivor.hpRatio ?? 1;
+        const newHp = Math.max(
+          0.25,
+          Number(
+            (
+              curHp *
+              (1 -
+                Math.min(0.75, remainingDamage / Math.max(1, survivor.power)))
+            ).toFixed(3),
+          ),
+        );
+        survivor.hpRatio = newHp;
+        survivor.power = Math.max(
+          1,
+          Math.round(survivor.power * (newHp / curHp)),
+        );
+      }
+    }
+  }
+
+  return survivors;
 }
 
 /**
@@ -184,6 +229,7 @@ export function resolveBattleStub(input: BattleInput): BattleRecord {
       winner: input.attackerOwner,
       survivingAttackers,
       survivingDefenders: [],
+      survivingDefenderTurrets: 0,
       ownershipFlipped: input.attackerOwner !== input.defenderOwner,
     };
   }
@@ -196,6 +242,17 @@ export function resolveBattleStub(input: BattleInput): BattleRecord {
     fleetDamage >= defenderFleetPower
       ? []
       : applyWeakestFirstDamage(defenderUnits, fleetDamage);
+
+  const turretCount = input.defenderActiveTurrets ?? input.defenderTier;
+  const perTurret = Math.max(
+    1,
+    Math.round(defenderStaticPower / Math.max(1, turretCount)),
+  );
+  const destroyedTurrets =
+    turretCount > 0 && rawAttackerDamage > 0
+      ? Math.min(turretCount, Math.floor(rawAttackerDamage / (perTurret * 1.15)))
+      : 0;
+  const survivingDefenderTurrets = Math.max(0, turretCount - destroyedTurrets);
 
   return {
     turn: input.turn,
@@ -213,8 +270,33 @@ export function resolveBattleStub(input: BattleInput): BattleRecord {
     winner: input.defenderOwner,
     survivingAttackers: [],
     survivingDefenders,
+    survivingDefenderTurrets,
     ownershipFlipped: false,
   };
+}
+
+function applyTacticalUnitHpRatios(
+  units: UnitInstance[],
+  unitHpRatios: Record<string, number> | undefined,
+): UnitInstance[] {
+  if (!unitHpRatios) {
+    return units;
+  }
+  for (const unit of units) {
+    const raw = unitHpRatios[unit.id];
+    if (raw === undefined || !Number.isFinite(raw)) {
+      continue;
+    }
+    const clamped = Math.max(0.01, Math.min(1, Number(raw.toFixed(3))));
+    const curHp = unit.hpRatio ?? 1;
+    if (clamped < 1) {
+      unit.hpRatio = clamped;
+    } else if (unit.hpRatio !== undefined) {
+      delete unit.hpRatio;
+    }
+    unit.power = Math.max(1, Math.round(unit.power * (clamped / curHp)));
+  }
+  return units;
 }
 
 /**
@@ -270,6 +352,21 @@ export function resolveBattleWithTacticalOutcome(
       !isIntercept && !playerWon && input.attackerOwner !== input.defenderOwner;
   }
 
+  applyTacticalUnitHpRatios(survivingAttackers, override.unitHpRatios);
+  applyTacticalUnitHpRatios(survivingDefenders, override.unitHpRatios);
+
+  let survivingDefenderTurrets: number | undefined;
+  if (!isIntercept) {
+    if (winner === input.attackerOwner) {
+      survivingDefenderTurrets = 0;
+    } else if (override.survivingTurretCount !== undefined) {
+      survivingDefenderTurrets = Math.max(
+        0,
+        Math.min(input.defenderTier, Math.round(override.survivingTurretCount)),
+      );
+    }
+  }
+
   return {
     turn: input.turn,
     nodeId: input.nodeId,
@@ -299,6 +396,9 @@ export function resolveBattleWithTacticalOutcome(
     winner,
     survivingAttackers,
     survivingDefenders,
+    ...(survivingDefenderTurrets !== undefined
+      ? { survivingDefenderTurrets }
+      : {}),
     ownershipFlipped,
   };
 }

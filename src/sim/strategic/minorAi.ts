@@ -25,10 +25,17 @@ export function runMinorFactionTurn(
       node.minorTurnsHeld % config.minorUpgradeIntervalTurns === 0 &&
       node.defenseTier < config.maxDefenseTier
     ) {
-      node.defenseTier = Math.min(
+      const prevTier = node.defenseTier;
+      const nextTier = Math.min(
         config.maxDefenseTier,
         node.defenseTier + 1,
       ) as DefenseTier;
+      node.defenseTier = nextTier;
+      node.baseDefenseTier = nextTier;
+      node.activeTurrets = Math.min(
+        nextTier,
+        (node.activeTurrets ?? prevTier) + (nextTier - prevTier),
+      );
     }
   }
 }

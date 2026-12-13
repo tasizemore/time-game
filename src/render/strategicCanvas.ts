@@ -4,11 +4,13 @@ import {
   STRATEGIC_NODE_LAYOUT,
   STRATEGIC_NODE_RADIUS,
 } from '../../data/strategicLayout';
+import { getCoexistingTwinUnitIds } from '../sim/strategic/index';
 import type {
   EligibleInterventionTarget,
   FactionId,
   StrategicNodeState,
   StrategicState,
+  TurnIntelSnapshot,
   WaveNodeImpactPreview,
 } from '../sim/strategic/types';
 
@@ -25,6 +27,7 @@ export interface StrategicRenderOverlay {
   isWaveProjection?: boolean;
   contestedCollapse?: boolean;
   waveImpactsByNode?: ReadonlyMap<string, WaveNodeImpactPreview>;
+  intelByNode?: TurnIntelSnapshot;
 }
 
 const COLORS = {
@@ -100,7 +103,7 @@ function drawRegularPolygon(
   ctx.closePath();
 }
 
-function drawFactionNodeShape(
+function traceFactionNodePath(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -109,19 +112,71 @@ function drawFactionNodeShape(
 ): void {
   if (owner === 'player') {
     drawRegularPolygon(ctx, x, y, radius, 6, -Math.PI / 6);
-    ctx.fillStyle = COLORS.playerFill;
-    ctx.strokeStyle = COLORS.playerStroke;
   } else if (owner === 'rival') {
     drawRegularPolygon(ctx, x, y, radius, 4, 0);
-    ctx.fillStyle = COLORS.rivalFill;
-    ctx.strokeStyle = COLORS.rivalStroke;
   } else if (owner === 'minor') {
     drawRegularPolygon(ctx, x, y, radius, 8, Math.PI / 8);
-    ctx.fillStyle = COLORS.minorFill;
-    ctx.strokeStyle = COLORS.minorStroke;
   } else {
     ctx.beginPath();
     ctx.arc(x, y, radius, 0, Math.PI * 2);
+  }
+}
+
+function getFoggedStrokeColor(owner: FactionId): string {
+  if (owner === 'player') return '#64748b';
+  if (owner === 'rival') return '#9a705a';
+  if (owner === 'minor') return '#8c5e5e';
+  return '#64748b';
+}
+
+function drawFactionNodeShape(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  owner: FactionId,
+  isFogged: boolean,
+): void {
+  if (isFogged) {
+    ctx.save();
+    traceFactionNodePath(ctx, x, y, radius, owner);
+    ctx.fillStyle = '#1e293b';
+    ctx.fill();
+
+    // Crosshatch fill inside fogged node silhouette
+    ctx.save();
+    traceFactionNodePath(ctx, x, y, radius, owner);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let d = -radius * 2; d <= radius * 2; d += 7) {
+      ctx.moveTo(x + d - radius, y + radius);
+      ctx.lineTo(x + d + radius, y - radius);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    traceFactionNodePath(ctx, x, y, radius, owner);
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = getFoggedStrokeColor(owner);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  traceFactionNodePath(ctx, x, y, radius, owner);
+  if (owner === 'player') {
+    ctx.fillStyle = COLORS.playerFill;
+    ctx.strokeStyle = COLORS.playerStroke;
+  } else if (owner === 'rival') {
+    ctx.fillStyle = COLORS.rivalFill;
+    ctx.strokeStyle = COLORS.rivalStroke;
+  } else if (owner === 'minor') {
+    ctx.fillStyle = COLORS.minorFill;
+    ctx.strokeStyle = COLORS.minorStroke;
+  } else {
     ctx.fillStyle = COLORS.neutralFill;
     ctx.strokeStyle = COLORS.neutralStroke;
   }
@@ -137,12 +192,15 @@ function drawPillBadge(
   text: string,
   borderColor: string,
   textColor: string,
+  compact = false,
 ): void {
   ctx.save();
-  ctx.font = 'bold 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-  const paddingX = 7;
+  ctx.font = compact
+    ? 'bold 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+    : 'bold 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  const paddingX = compact ? 5 : 6;
   const width = Math.ceil(ctx.measureText(text).width) + paddingX * 2;
-  const height = 18;
+  const height = compact ? 14 : 16;
   const left = centerX - width / 2;
   const top = centerY - height / 2;
 
@@ -156,6 +214,125 @@ function drawPillBadge(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(text, centerX, centerY + 0.5);
+  ctx.restore();
+}
+
+interface StructurePip {
+  label: string;
+  borderColor: string;
+  textColor: string;
+}
+
+function collectNodeStructurePips(node: StrategicNodeState): StructurePip[] {
+  const counts = new Map<string, number>();
+  for (const s of node.structures) {
+    counts.set(s, (counts.get(s) ?? 0) + 1);
+  }
+  const pips: StructurePip[] = [];
+  if ((counts.get('time_gate') ?? 0) > 0 || node.isChronoRelay) {
+    pips.push({ label: 'GATE', borderColor: '#22d3ee', textColor: '#67e8f9' });
+  }
+  const extCount = counts.get('metal_extractor') ?? 0;
+  if (extCount > 0) {
+    pips.push({
+      label: extCount > 1 ? `EXT×${extCount}` : 'EXT',
+      borderColor: '#94a3b8',
+      textColor: '#e2e8f0',
+    });
+  }
+  const refCount = counts.get('crystal_refinery') ?? 0;
+  if (refCount > 0) {
+    pips.push({
+      label: refCount > 1 ? `REF×${refCount}` : 'REF',
+      borderColor: '#38bdf8',
+      textColor: '#bae6fd',
+    });
+  }
+  if ((counts.get('chronoscope') ?? 0) > 0 || node.hasChronoscope) {
+    pips.push({ label: 'SCP', borderColor: '#a78bfa', textColor: '#ddd6fe' });
+  }
+  if ((counts.get('chronium_spire') ?? 0) > 0) {
+    pips.push({ label: 'SPR', borderColor: '#2dd4bf', textColor: '#99f6e4' });
+  }
+  return pips;
+}
+
+function drawStructureBadges(
+  ctx: CanvasRenderingContext2D,
+  pips: readonly StructurePip[],
+  centerX: number,
+  centerY: number,
+): void {
+  if (pips.length === 0) return;
+  ctx.save();
+  ctx.font = 'bold 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  const paddingX = 4;
+  const gap = 3;
+  const height = 14;
+  const widths = pips.map((p) => Math.ceil(ctx.measureText(p.label).width) + paddingX * 2);
+  const totalWidth =
+    widths.reduce((acc, w) => acc + w, 0) + gap * Math.max(0, pips.length - 1);
+  let cursorX = centerX - totalWidth / 2;
+
+  for (let i = 0; i < pips.length; i += 1) {
+    const pip = pips[i]!;
+    const w = widths[i]!;
+    const top = centerY - height / 2;
+    ctx.fillStyle = COLORS.badgeBg;
+    ctx.strokeStyle = pip.borderColor;
+    ctx.lineWidth = 1.25;
+    ctx.fillRect(cursorX, top, w, height);
+    ctx.strokeRect(cursorX, top, w, height);
+
+    ctx.fillStyle = pip.textColor;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(pip.label, cursorX + w / 2, centerY + 0.5);
+    cursorX += w + gap;
+  }
+  ctx.restore();
+}
+
+function drawOrbitalTurretPips(
+  ctx: CanvasRenderingContext2D,
+  node: StrategicNodeState,
+  x: number,
+  y: number,
+): void {
+  const totalTurrets = node.defenseTier;
+  const activeTurrets = Math.max(
+    0,
+    Math.min(totalTurrets, node.activeTurrets ?? node.defenseTier),
+  );
+  const pipSize = 7;
+  const pipGap = 3;
+  const startX = x + STRATEGIC_NODE_RADIUS + 6;
+  const startY = y - STRATEGIC_NODE_RADIUS + 1;
+
+  ctx.save();
+  for (let i = 0; i < totalTurrets; i += 1) {
+    const px = startX;
+    const py = startY + i * (pipSize + pipGap);
+    if (i < activeTurrets) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.25;
+      ctx.fillRect(px, py, pipSize, pipSize);
+      ctx.strokeRect(px, py, pipSize, pipSize);
+    } else {
+      ctx.fillStyle = '#0f172a';
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 1.25;
+      ctx.fillRect(px, py, pipSize, pipSize);
+      ctx.strokeRect(px, py, pipSize, pipSize);
+      ctx.beginPath();
+      ctx.moveTo(px + 1.5, py + 1.5);
+      ctx.lineTo(px + pipSize - 1.5, py + pipSize - 1.5);
+      ctx.moveTo(px + pipSize - 1.5, py + 1.5);
+      ctx.lineTo(px + 1.5, py + pipSize - 1.5);
+      ctx.stroke();
+    }
+  }
   ctx.restore();
 }
 
@@ -233,8 +410,14 @@ function drawEdges(
 function drawPendingAttacks(
   ctx: CanvasRenderingContext2D,
   state: StrategicState,
+  intelByNode?: TurnIntelSnapshot,
 ): void {
   for (const attack of state.pendingAttacks) {
+    if (intelByNode && attack.attackerOwner !== 'player') {
+      const fromVisible = intelByNode[attack.fromNodeId]?.visibility === 'visible';
+      const toVisible = intelByNode[attack.targetNodeId]?.visibility === 'visible';
+      if (!fromVisible && !toVisible) continue;
+    }
     const from = STRATEGIC_NODE_LAYOUT[attack.fromNodeId];
     const to = STRATEGIC_NODE_LAYOUT[attack.targetNodeId];
     if (!from || !to) continue;
@@ -297,6 +480,9 @@ function drawNode(
 ): void {
   const isSelected = overlay.selectedNodeId === node.id;
   const isHovered = overlay.hoveredNodeId === node.id;
+  const nodeIntel = overlay.intelByNode?.[node.id];
+  const isFogged =
+    nodeIntel?.visibility === 'fogged' || Boolean(node.maskedFleet);
   const isFlipped =
     overlay.viewMode === 'present' && overlay.flippedNodeIds.has(node.id);
   const waveImpact =
@@ -370,10 +556,10 @@ function drawNode(
   }
 
   // Core faction geometric body.
-  drawFactionNodeShape(ctx, x, y, STRATEGIC_NODE_RADIUS, node.owner);
+  drawFactionNodeShape(ctx, x, y, STRATEGIC_NODE_RADIUS, node.owner, isFogged);
 
-  // Chrono Relay subtle cyan inner ring.
-  if (node.isChronoRelay) {
+  // Time Gate subtle cyan inner ring (visible nodes).
+  if (!isFogged && (node.structures.includes('time_gate') || node.isChronoRelay)) {
     ctx.save();
     ctx.strokeStyle = '#22d3ee';
     ctx.lineWidth = 1.5;
@@ -383,8 +569,8 @@ function drawNode(
     ctx.restore();
   }
 
-  // Chronal Anchor gold corner diamond ticks.
-  if (node.isAnchored) {
+  // Chronal Anchor gold corner ticks.
+  if (!isFogged && node.isAnchored) {
     ctx.save();
     ctx.strokeStyle = '#facc15';
     ctx.lineWidth = 2;
@@ -399,7 +585,7 @@ function drawNode(
 
   // Defense Tier label + 4-pip tier bar inside the node.
   ctx.save();
-  ctx.fillStyle = COLORS.textPrimary;
+  ctx.fillStyle = isFogged ? COLORS.textMuted : COLORS.textPrimary;
   ctx.font = 'bold 16px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -412,12 +598,52 @@ function drawNode(
   const pipY = y + 9;
   for (let tier = 1; tier <= 4; tier += 1) {
     ctx.fillStyle =
-      tier <= node.defenseTier ? COLORS.pipActive : COLORS.pipInactive;
+      tier <= node.defenseTier
+        ? isFogged
+          ? COLORS.textMuted
+          : COLORS.pipActive
+        : COLORS.pipInactive;
     ctx.fillRect(pipStartX + (tier - 1) * (pipSize + pipGap), pipY, pipSize, pipSize);
   }
   ctx.restore();
 
+  // Visible-node structure pips, turret pips, attrition DMG, and TWIN badges.
+  const structurePips = isFogged ? [] : collectNodeStructurePips(node);
+  if (!isFogged) {
+    drawStructureBadges(ctx, structurePips, x, y - STRATEGIC_NODE_RADIUS - 11);
+    drawOrbitalTurretPips(ctx, node, x, y);
+
+    const hasDamaged = node.fleet.some((u) => (u.hpRatio ?? 1) < 1);
+    if (hasDamaged) {
+      drawPillBadge(
+        ctx,
+        x - STRATEGIC_NODE_RADIUS - 18,
+        y + 10,
+        'DMG',
+        '#f59e0b',
+        '#fcd34d',
+        true,
+      );
+    }
+
+    if (getCoexistingTwinUnitIds(node.fleet).size > 0) {
+      drawPillBadge(
+        ctx,
+        x + STRATEGIC_NODE_RADIUS + 20,
+        y + 10,
+        'TWIN',
+        '#facc15',
+        '#fef08a',
+        true,
+      );
+    }
+  }
+
   // Top status badge (WAVE IMPACT / FLIPPED / BATTLE SITE / INTERVENE + Chronal Scar).
+  const topBadgeY =
+    structurePips.length > 0
+      ? y - STRATEGIC_NODE_RADIUS - 27
+      : y - STRATEGIC_NODE_RADIUS - 20;
   if (waveImpact) {
     const label = waveImpact.ownershipWillFlip
       ? `WAVE ${waveImpact.earliestEtaTurns}T → ${waveImpact.projectedOwner === 'player' ? 'PLAYER' : waveImpact.projectedOwner.toUpperCase()}`
@@ -425,7 +651,7 @@ function drawNode(
     drawPillBadge(
       ctx,
       x,
-      y - STRATEGIC_NODE_RADIUS - 20,
+      topBadgeY,
       label,
       '#38bdf8',
       '#7dd3fc',
@@ -434,7 +660,7 @@ function drawNode(
     drawPillBadge(
       ctx,
       x,
-      y - STRATEGIC_NODE_RADIUS - 20,
+      topBadgeY,
       'FLIPPED',
       COLORS.flippedRingOuter,
       COLORS.flippedRingOuter,
@@ -455,25 +681,17 @@ function drawNode(
         ? COLORS.battleSiteRing
         : COLORS.eligibleRing
       : '#93c5fd';
-    drawPillBadge(ctx, x, y - STRATEGIC_NODE_RADIUS - 20, label, color, color);
+    drawPillBadge(ctx, x, topBadgeY, label, color, color);
   }
 
-  // Bottom labels: Node Name + Fleet Count + Production Queue + Tags.
+  // Bottom labels: Node Name + Fleet Count (or Fog of War badge).
   ctx.save();
   ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-  ctx.fillStyle = COLORS.textPrimary;
+  ctx.fillStyle = isFogged ? COLORS.textSecondary : COLORS.textPrimary;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   const hqSuffix = node.isHomeworld ? ' [HQ]' : '';
-  const relaySuffix = node.isChronoRelay ? ' [R]' : '';
-  const anchorSuffix = node.isAnchored ? ' [A]' : '';
-  const scopeSuffix = node.hasChronoscope ? ' [S]' : '';
-  ctx.fillText(
-    `${node.name}${hqSuffix}${relaySuffix}${anchorSuffix}${scopeSuffix}`,
-    x,
-    y + STRATEGIC_NODE_RADIUS + 9,
-  );
-
+  const anchorSuffix = !isFogged && node.isAnchored ? ' [A]' : '';
   const ownerTag =
     node.owner === 'player'
       ? state.playerFaction === 'vanguard'
@@ -484,11 +702,38 @@ function drawNode(
         : node.owner === 'minor'
           ? 'Minor'
           : 'Neutral';
+
+  if (isFogged) {
+    ctx.fillText(
+      `${node.name}${hqSuffix} (${ownerTag})`,
+      x,
+      y + STRATEGIC_NODE_RADIUS + 8,
+    );
+    ctx.restore();
+    const lastSeen = nodeIntel?.lastSeenTurn ?? 0;
+    drawPillBadge(
+      ctx,
+      x,
+      y + STRATEGIC_NODE_RADIUS + 28,
+      `? (T${lastSeen})`,
+      '#64748b',
+      '#cbd5e1',
+      true,
+    );
+    return;
+  }
+
+  ctx.fillText(
+    `${node.name}${hqSuffix}${anchorSuffix}`,
+    x,
+    y + STRATEGIC_NODE_RADIUS + 9,
+  );
+
   const queueTag =
     node.productionQueue.length > 0 ? ` | Q:${node.productionQueue.length}` : '';
   const unmooredTag = node.fleet.some((u) => u.unmoored) ? ' | !UNMOORED' : '';
   const driftTag = node.fleet.some((u) => (u.chronalDriftTurns ?? 0) > 0)
-    ? ' | !DRIFT'
+    ? ' | !SICK'
     : '';
   const stunTag = node.paradoxStunTurns > 0 ? ' | !STUN' : '';
   const fleetLabel = `${ownerTag} | Fleet: ${node.fleet.length}${queueTag}${unmooredTag}${driftTag}${stunTag}`;
@@ -558,7 +803,7 @@ export function renderStrategicCanvas(
   drawEdges(ctx, state, overlay.selectedNodeId);
 
   if (overlay.viewMode === 'present' || overlay.viewMode === 'past_mutable') {
-    drawPendingAttacks(ctx, state);
+    drawPendingAttacks(ctx, state, overlay.intelByNode);
   }
 
   const eligibleMap = new Map<string, EligibleInterventionTarget>();

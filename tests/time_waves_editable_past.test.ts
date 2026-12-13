@@ -228,6 +228,7 @@ describe('Phase 4: Editable Mutable Past & Discrete-Turn Time Waves', () => {
     const example3Config = {
       ...DEFAULT_STRATEGIC_CONFIG,
       startingAlloy: 90,
+      startingCrystal: 30,
       startingRivalAlloy: 0,
       startingChronoCharge: 180,
       waveSpeedTurnsPerRound: 3,
@@ -240,6 +241,7 @@ describe('Phase 4: Editable Mutable Past & Discrete-Turn Time Waves', () => {
           defenseTier: 4 as const,
           alloyIncome: 25,
           chronoIncome: 5,
+          initialStructures: ['time_gate' as const],
           initialFleet: [] as ('frigate')[],
           neighbors: ['planet_b'],
         },
@@ -393,6 +395,7 @@ describe('Phase 4: Editable Mutable Past & Discrete-Turn Time Waves', () => {
           defenseTier: 1 as const,
           alloyIncome: 0,
           chronoIncome: 0,
+          initialStructures: ['time_gate' as const],
           initialFleet: ['dreadnought', 'dreadnought'] as ('dreadnought')[],
           neighbors: ['relay_mid'],
         },
@@ -563,7 +566,9 @@ describe('Phase 4: Editable Mutable Past & Discrete-Turn Time Waves', () => {
     const recalledNow = presentUnitsT7.find((u) => u.id === jumpedId)!;
     expect(recalledNow).toBeDefined();
     expect(recalledNow.chronalDriftTurns).toBeUndefined();
-    expect(recalledNow.power).toBe(60);
+    // Turn 4 capture of neutral_gamma left hpRatio < 1 (0.738 -> power 44 after drift clears).
+    expect(recalledNow.hpRatio).toBeLessThan(1);
+    expect(recalledNow.power).toBe(44);
 
     let safety = 0;
     while (
@@ -577,7 +582,11 @@ describe('Phase 4: Editable Mutable Past & Discrete-Turn Time Waves', () => {
     const finalUnits = game.getPresentState().nodeOrder.flatMap(
       (id) => game.getPresentState().nodes[id]!.fleet,
     );
-    expect(finalUnits.filter((u) => u.id === jumpedId)).toHaveLength(1);
+    const matchingFinal = finalUnits.filter((u) => u.id === jumpedId);
+    expect(matchingFinal).toHaveLength(1);
+    // After settling 1 uncontested turn in Present, passive repair restores full 60 power.
+    expect(matchingFinal[0]!.hpRatio).toBeUndefined();
+    expect(matchingFinal[0]!.power).toBe(60);
   });
 
   it('expands faction Temporal Reach from 8T to 12T via Deep-Time Chronoscope and preserves spatial-temporal RNG locality', () => {
@@ -655,13 +664,24 @@ describe('Phase 4: Editable Mutable Past & Discrete-Turn Time Waves', () => {
       config: {
         ...DEFAULT_STRATEGIC_CONFIG,
         startingAlloy: 200,
+        startingCrystal: 60,
         startingChronoCharge: 200,
       },
     });
 
-    // Build extra ships and capture Relay Alpha (`neutral_alpha`), massing a murderball there by Turn 5.
+    // Capture Relay Alpha (`neutral_alpha`) early, build a Time Gate there, and mass a murderball by Turn 5.
+    const initialHomeUnits = game
+      .getPresentState()
+      .nodes['hegemony_home']!.fleet.map((u) => u.id);
+    expect(
+      game.dispatchFleet('hegemony_home', 'neutral_alpha', initialHomeUnits).ok,
+    ).toBe(true);
     game.produceUnit('hegemony_home', 'cruiser');
     game.produceUnit('hegemony_home', 'frigate');
+    game.advanceTurn(); // -> Turn 2 (Relay Alpha captured)
+    expect(game.queueStructureProduction('neutral_alpha', 'time_gate').ok).toBe(
+      true,
+    );
     while (game.getCurrentTurn() < 4 && game.getMatchStatus() === 'ongoing') {
       game.advanceTurn();
     }
@@ -671,7 +691,7 @@ describe('Phase 4: Editable Mutable Past & Discrete-Turn Time Waves', () => {
     expect(
       game.dispatchFleet('hegemony_home', 'neutral_alpha', homeUnits).ok,
     ).toBe(true);
-    game.advanceTurn(); // -> Turn 5 (Relay Alpha is now player-owned with the murderball!)
+    game.advanceTurn(); // -> Turn 5 (Relay Alpha has Time Gate + murderball!)
 
     expect(game.getCurrentTurn()).toBe(5);
     const alphaFleet = game.getPresentState().nodes['neutral_alpha']!.fleet;

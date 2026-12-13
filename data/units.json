@@ -9,7 +9,10 @@
     "damage": 10,
     "fireCooldownTicks": 30,
     "shape": "triangle",
-    "isStatic": false
+    "isStatic": false,
+    "weaponClass": "laser",
+    "sightRange": 340,
+    "hardpoints": []
   },
   "heavy_cruiser": {
     "id": "heavy_cruiser",
@@ -21,7 +24,41 @@
     "damage": 34,
     "fireCooldownTicks": 45,
     "shape": "rectangle",
-    "isStatic": false
+    "isStatic": false,
+    "weaponClass": "plasma",
+    "projectileSpeed": 360,
+    "sightRange": 380,
+    "hardpoints": [
+      {
+        "id": "hp_shields",
+        "role": "shields",
+        "label": "Shields",
+        "maxHp": 140,
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      {
+        "id": "hp_plasma",
+        "role": "weapons",
+        "label": "Plasma Battery",
+        "maxHp": 110,
+        "offsetX": 10,
+        "offsetY": 0,
+        "weaponClass": "plasma",
+        "damage": 34,
+        "range": 215,
+        "fireCooldownTicks": 45,
+        "projectileSpeed": 360
+      },
+      {
+        "id": "hp_engines",
+        "role": "engines",
+        "label": "Engines",
+        "maxHp": 90,
+        "offsetX": -14,
+        "offsetY": 0
+      }
+    ]
   },
   "dreadnought": {
     "id": "dreadnought",
@@ -33,7 +70,53 @@
     "damage": 56,
     "fireCooldownTicks": 50,
     "shape": "rectangle",
-    "isStatic": false
+    "isStatic": false,
+    "weaponClass": "torpedo",
+    "projectileSpeed": 230,
+    "sightRange": 420,
+    "hardpoints": [
+      {
+        "id": "hp_shields",
+        "role": "shields",
+        "label": "Heavy Shields",
+        "maxHp": 240,
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      {
+        "id": "hp_torpedo",
+        "role": "weapons",
+        "label": "Torpedo Tubes",
+        "maxHp": 150,
+        "offsetX": 14,
+        "offsetY": -8,
+        "weaponClass": "torpedo",
+        "damage": 38,
+        "range": 245,
+        "fireCooldownTicks": 54,
+        "projectileSpeed": 230
+      },
+      {
+        "id": "hp_laser",
+        "role": "weapons",
+        "label": "Beam Battery",
+        "maxHp": 130,
+        "offsetX": 10,
+        "offsetY": 8,
+        "weaponClass": "laser",
+        "damage": 22,
+        "range": 225,
+        "fireCooldownTicks": 34
+      },
+      {
+        "id": "hp_engines",
+        "role": "engines",
+        "label": "Engines",
+        "maxHp": 140,
+        "offsetX": -18,
+        "offsetY": 0
+      }
+    ]
   },
   "strike_raider": {
     "id": "strike_raider",
@@ -45,7 +128,10 @@
     "damage": 11,
     "fireCooldownTicks": 24,
     "shape": "diamond",
-    "isStatic": false
+    "isStatic": false,
+    "weaponClass": "laser",
+    "sightRange": 370,
+    "hardpoints": []
   },
   "pulse_interceptor": {
     "id": "pulse_interceptor",
@@ -57,7 +143,33 @@
     "damage": 28,
     "fireCooldownTicks": 30,
     "shape": "diamond",
-    "isStatic": false
+    "isStatic": false,
+    "weaponClass": "plasma",
+    "projectileSpeed": 380,
+    "sightRange": 370,
+    "hardpoints": [
+      {
+        "id": "hp_plasma",
+        "role": "weapons",
+        "label": "Pulse Array",
+        "maxHp": 85,
+        "offsetX": 8,
+        "offsetY": 0,
+        "weaponClass": "plasma",
+        "damage": 28,
+        "range": 225,
+        "fireCooldownTicks": 30,
+        "projectileSpeed": 380
+      },
+      {
+        "id": "hp_engines",
+        "role": "engines",
+        "label": "Thrusters",
+        "maxHp": 75,
+        "offsetX": -12,
+        "offsetY": 0
+      }
+    ]
   },
   "phase_cruiser": {
     "id": "phase_cruiser",
@@ -69,7 +181,41 @@
     "damage": 52,
     "fireCooldownTicks": 38,
     "shape": "diamond",
-    "isStatic": false
+    "isStatic": false,
+    "weaponClass": "torpedo",
+    "projectileSpeed": 240,
+    "sightRange": 410,
+    "hardpoints": [
+      {
+        "id": "hp_shields",
+        "role": "shields",
+        "label": "Phase Shields",
+        "maxHp": 150,
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      {
+        "id": "hp_torpedo",
+        "role": "weapons",
+        "label": "Proton Tubes",
+        "maxHp": 120,
+        "offsetX": 14,
+        "offsetY": 0,
+        "weaponClass": "torpedo",
+        "damage": 52,
+        "range": 255,
+        "fireCooldownTicks": 38,
+        "projectileSpeed": 240
+      },
+      {
+        "id": "hp_engines",
+        "role": "engines",
+        "label": "Warp Vanes",
+        "maxHp": 95,
+        "offsetX": -14,
+        "offsetY": 0
+      }
+    ]
   },
   "defense_turret": {
     "id": "defense_turret",
@@ -77,10 +223,14 @@
     "maxHp": 200,
     "speed": 0,
     "radius": 15,
-    "range": 210,
+    "range": 260,
     "damage": 16,
     "fireCooldownTicks": 36,
     "shape": "square",
-    "isStatic": true
+    "isStatic": true,
+    "weaponClass": "plasma",
+    "projectileSpeed": 420,
+    "sightRange": 330,
+    "hardpoints": []
   }
 }

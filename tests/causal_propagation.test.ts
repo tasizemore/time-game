@@ -35,7 +35,9 @@ describe('Phase 2: Causal Propagation, Paradoxes, Scars & Anchors', () => {
           defenseTier: 1 as const,
           alloyIncome: 0,
           chronoIncome: 0,
-          initialFleet: ['militia'] as ('militia')[],
+          // Keep neutral_alpha garrisoned only by Tier 1 static defense (15) so Rival's
+          // cruiser after T1 relay_west attrition (21 power) still captures it on T2 (>= 19).
+          initialFleet: [] as ('militia')[],
           neighbors: ['hegemony_home', 'relay_west'],
         },
         {
@@ -137,7 +139,9 @@ describe('Phase 2: Causal Propagation, Paradoxes, Scars & Anchors', () => {
           defenseTier: 1 as const,
           alloyIncome: 0,
           chronoIncome: 0,
-          initialFleet: ['militia'] as ('militia')[],
+          // Keep neutral_alpha garrisoned only by Tier 1 static defense (15) so Rival's
+          // cruiser after T1 relay_west attrition (21 power) still captures it on T2 (>= 19).
+          initialFleet: [] as ('militia')[],
           neighbors: ['hegemony_home', 'relay_west'],
         },
         {
@@ -202,14 +206,18 @@ describe('Phase 2: Causal Propagation, Paradoxes, Scars & Anchors', () => {
     expect(jump.ripple.paradoxEvents[0]!.consumedUnitId).toBe(newFrig.id);
     expect(jump.ripple.paradoxEvents[0]!.survivedInPresent).toBe(true);
 
-    // Surviving injected frigate at juicy_neutral is Chronally Unmoored (-35% power = round(12 * 0.65) = 8).
+    // Surviving injected frigate at juicy_neutral is Chronally Unmoored (-35% power)
+    // and retains T1 static defense attrition partially healed on T2 (hpRatio ~ 0.767 -> power 6).
     const spireFleet = g.getPresentState().nodes['juicy_neutral']!.fleet;
     const unmooredFrig = spireFleet.find(
       (u) => u.id === `${newFrig.id}@intervention_1`,
     )!;
     expect(unmooredFrig).toBeDefined();
     expect(unmooredFrig.unmoored).toBe(true);
-    expect(unmooredFrig.power).toBe(Math.round(12 * 0.65));
+    expect(unmooredFrig.hpRatio).toBeLessThan(1);
+    expect(unmooredFrig.power).toBe(
+      Math.round(12 * (unmooredFrig.hpRatio ?? 1) * 0.65),
+    );
 
     // Tactical simulation also applies -35% HP & damage to unmoored units.
     const tBattle = initTacticalBattle({

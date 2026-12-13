@@ -1,14 +1,77 @@
+import { DEFAULT_STRATEGIC_CONFIG, DEFAULT_STRUCTURES } from '../../../data/strategicConfig';
 import { SeededRng, hashSpatialTemporalSeed } from '../rng';
-import { sumFleetPower } from './battleResolver';
+import { getNodeEffectiveStaticPower, sumFleetPower } from './battleResolver';
 import type {
   FactionId,
   ProductionJob,
   StrategicConfig,
   StrategicNodeState,
   StrategicState,
+  StructureDefinitionConfig,
+  StructureTypeId,
+  UnitArchetypeConfig,
   UnitArchetypeId,
   UnitInstance,
 } from './types';
+
+function getUnitMetalCost(arch: UnitArchetypeConfig): number {
+  return arch.metalCost ?? arch.alloyCost;
+}
+
+function getUnitCrystalCost(arch: UnitArchetypeConfig): number {
+  return arch.crystalCost ?? 0;
+}
+
+function getStructureDefs(
+  config: StrategicConfig,
+): Record<StructureTypeId, StructureDefinitionConfig> {
+  return (
+    config.structureDefinitions ??
+    DEFAULT_STRATEGIC_CONFIG.structureDefinitions ??
+    DEFAULT_STRUCTURES
+  );
+}
+
+function countBuiltOrQueuedStructure(
+  node: StrategicNodeState,
+  structureId: StructureTypeId,
+): number {
+  const built = node.structures.filter((s) => s === structureId).length;
+  const queued = node.productionQueue.filter(
+    (j) => j.kind === 'structure' && j.structureId === structureId,
+  ).length;
+  return built + queued;
+}
+
+function canQueueStructure(
+  node: StrategicNodeState,
+  structureId: StructureTypeId,
+  state: StrategicState,
+  config: StrategicConfig,
+): boolean {
+  const defs = getStructureDefs(config);
+  const def = defs[structureId];
+  if (!def) return false;
+  if (countBuiltOrQueuedStructure(node, structureId) >= def.maxPerNode) {
+    return false;
+  }
+  if (
+    def.requiresTimeGate &&
+    !node.structures.includes('time_gate') &&
+    !node.isChronoRelay
+  ) {
+    return false;
+  }
+  if (
+    structureId === 'orbital_defense' &&
+    node.defenseTier >= config.maxDefenseTier
+  ) {
+    return false;
+  }
+  return (
+    state.rivalMetal >= def.metalCost && state.rivalCrystal >= def.crystalCost
+  );
+}
 
 function sumDepartingOwnerPower(
   state: StrategicState,
@@ -72,27 +135,105 @@ function chooseProductionArchetype(
   totalRivalUnits: number,
   isThreatened: boolean,
 ): UnitArchetypeId | null {
-  const dreadCost = config.unitArchetypes.dreadnought.alloyCost;
-  const cruiserCost = config.unitArchetypes.cruiser.alloyCost;
-  const frigateCost = config.unitArchetypes.frigate.alloyCost;
+  const dread = config.unitArchetypes.dreadnought;
+  const cruiser = config.unitArchetypes.cruiser;
+  const frigate = config.unitArchetypes.frigate;
 
-  if (state.rivalAlloy >= dreadCost && rivalNodeCount >= 3 && totalRivalUnits >= 4) {
+  const dreadMetal = getUnitMetalCost(dread);
+  const dreadCrystal = getUnitCrystalCost(dread);
+  const cruiserMetal = getUnitMetalCost(cruiser);
+  const cruiserCrystal = getUnitCrystalCost(cruiser);
+  const frigateMetal = getUnitMetalCost(frigate);
+  const frigateCrystal = getUnitCrystalCost(frigate);
+
+  if (
+    state.rivalMetal >= dreadMetal &&
+    state.rivalCrystal >= dreadCrystal &&
+    rivalNodeCount >= 3 &&
+    totalRivalUnits >= 4
+  ) {
     return 'dreadnought';
   }
-  if (state.rivalAlloy >= cruiserCost && totalRivalUnits >= 3) {
+  if (
+    state.rivalMetal >= cruiserMetal &&
+    state.rivalCrystal >= cruiserCrystal &&
+    totalRivalUnits >= 3
+  ) {
     return 'cruiser';
   }
-  // Hold Alloy for a Cruiser next turn when healthy and unthreatened.
+  // Hold Metal for a Cruiser next turn when healthy, unthreatened, and Crystal is available.
   if (
-    state.rivalAlloy >= Math.floor(cruiserCost * 0.65) &&
+    state.rivalMetal >= Math.floor(cruiserMetal * 0.65) &&
+    state.rivalCrystal >= cruiserCrystal &&
     totalRivalUnits >= 4 &&
     !isThreatened
   ) {
     return null;
   }
-  if (state.rivalAlloy >= frigateCost) {
+  if (
+    state.rivalMetal >= frigateMetal &&
+    state.rivalCrystal >= frigateCrystal
+  ) {
     return 'frigate';
   }
+  return null;
+}
+
+function chooseRivalStructure(
+  node: StrategicNodeState,
+  state: StrategicState,
+  config: StrategicConfig,
+  rivalNodeCount: number,
+  totalRivalUnits: number,
+  totalRivalMetalIncome: number,
+  totalRivalCrystalIncome: number,
+  isFrontline: boolean,
+  isThreatened: boolean,
+): StructureTypeId | null {
+  if (totalRivalUnits < 4) {
+    return null;
+  }
+
+  // Fortify threatened front-line worlds once fleet count is healthy.
+  if (
+    isFrontline &&
+    isThreatened &&
+    canQueueStructure(node, 'orbital_defense', state, config)
+  ) {
+    return 'orbital_defense';
+  }
+
+  // Opportunistically build economy extractors/refineries on safe rear/economy nodes.
+  if (!isThreatened && !isFrontline) {
+    if (
+      (state.rivalCrystal < 20 || totalRivalCrystalIncome < 18) &&
+      canQueueStructure(node, 'crystal_refinery', state, config)
+    ) {
+      return 'crystal_refinery';
+    }
+    if (
+      totalRivalMetalIncome < 56 &&
+      canQueueStructure(node, 'metal_extractor', state, config)
+    ) {
+      return 'metal_extractor';
+    }
+  } else if (!isThreatened && rivalNodeCount >= 3) {
+    if (
+      state.rivalCrystal < 14 &&
+      countBuiltOrQueuedStructure(node, 'crystal_refinery') === 0 &&
+      canQueueStructure(node, 'crystal_refinery', state, config)
+    ) {
+      return 'crystal_refinery';
+    }
+    if (
+      totalRivalMetalIncome < 44 &&
+      countBuiltOrQueuedStructure(node, 'metal_extractor') === 0 &&
+      canQueueStructure(node, 'metal_extractor', state, config)
+    ) {
+      return 'metal_extractor';
+    }
+  }
+
   return null;
 }
 
@@ -120,9 +261,17 @@ export function planRivalTurn(
   }
 
   let totalRivalUnits = 0;
+  let totalRivalMetalIncome = 0;
+  let totalRivalCrystalIncome = 0;
   for (const node of rivalNodes) {
-    totalRivalUnits += node.fleet.length + node.productionQueue.length;
+    totalRivalUnits +=
+      node.fleet.length +
+      node.productionQueue.filter((j) => j.kind !== 'structure').length;
+    totalRivalMetalIncome += node.metalIncome;
+    totalRivalCrystalIncome += node.crystalIncome;
   }
+
+  const defs = getStructureDefs(config);
 
   // 1. Production Pass: front-line nodes first, 1 active build job per node at a time.
   const productionOrder = [...rivalNodes].sort((a, b) => {
@@ -139,14 +288,48 @@ export function planRivalTurn(
       continue;
     }
 
+    const isFrontline = isFrontlineRivalNode(node, state);
     const adjacentHostilePower = node.neighbors.reduce((maxPwr, neighborId) => {
       const neighbor = state.nodes[neighborId];
       if (!neighbor || neighbor.owner === 'rival') return maxPwr;
       return Math.max(maxPwr, sumFleetPower(neighbor.fleet));
     }, 0);
     const localDefense =
-      config.defenseTierPower[node.defenseTier] + sumFleetPower(node.fleet);
+      getNodeEffectiveStaticPower(node, config) + sumFleetPower(node.fleet);
     const isThreatened = adjacentHostilePower >= localDefense * 0.8;
+
+    const structureId = chooseRivalStructure(
+      node,
+      state,
+      config,
+      rivalNodes.length,
+      totalRivalUnits,
+      totalRivalMetalIncome,
+      totalRivalCrystalIncome,
+      isFrontline,
+      isThreatened,
+    );
+
+    if (structureId) {
+      const def = defs[structureId];
+      state.rivalMetal -= def.metalCost;
+      state.rivalCrystal -= def.crystalCost;
+      state.rivalAlloy = state.rivalMetal;
+      const job: ProductionJob = {
+        id: `job_${state.nextOrderSeq}`,
+        kind: 'structure',
+        structureId: def.id,
+        owner: 'rival',
+        turnsRemaining: def.buildTurns,
+        totalTurns: def.buildTurns,
+        costPaid: def.metalCost,
+        metalCostPaid: def.metalCost,
+        crystalCostPaid: def.crystalCost,
+      };
+      state.nextOrderSeq += 1;
+      node.productionQueue.push(job);
+      continue;
+    }
 
     const archetypeId = chooseProductionArchetype(
       state,
@@ -160,11 +343,15 @@ export function planRivalTurn(
     }
 
     const arch = config.unitArchetypes[archetypeId];
-    if (state.rivalAlloy < arch.alloyCost) {
+    const metalCost = getUnitMetalCost(arch);
+    const crystalCost = getUnitCrystalCost(arch);
+    if (state.rivalMetal < metalCost || state.rivalCrystal < crystalCost) {
       continue;
     }
 
-    state.rivalAlloy -= arch.alloyCost;
+    state.rivalMetal -= metalCost;
+    state.rivalCrystal -= crystalCost;
+    state.rivalAlloy = state.rivalMetal;
     if (arch.buildTurns <= 0) {
       node.fleet.push({
         id: `unit_${state.nextUnitSeq}`,
@@ -179,11 +366,14 @@ export function planRivalTurn(
     } else {
       const job: ProductionJob = {
         id: `job_${state.nextOrderSeq}`,
+        kind: 'unit',
         archetype: arch.id,
         owner: 'rival',
         turnsRemaining: arch.buildTurns,
         totalTurns: arch.buildTurns,
-        costPaid: arch.alloyCost,
+        costPaid: metalCost,
+        metalCostPaid: metalCost,
+        crystalCostPaid: crystalCost,
       };
       state.nextOrderSeq += 1;
       node.productionQueue.push(job);
@@ -203,7 +393,7 @@ export function planRivalTurn(
     if (!hasAdjacentRival) continue;
 
     const defensePower =
-      config.defenseTierPower[target.defenseTier] +
+      getNodeEffectiveStaticPower(target, config) +
       sumFleetPower(target.fleet) +
       sumDepartingOwnerPower(state, target.id, target.owner);
 
@@ -213,7 +403,7 @@ export function planRivalTurn(
     } else if (target.owner === 'player') {
       priority = 65;
     } else if (target.owner === 'neutral') {
-      priority = 42 + target.chronoIncome * 4;
+      priority = 42 + target.chronoIncome * 4 + target.crystalIncome * 1.5;
     } else if (target.owner === 'minor') {
       priority = target.defenseTier <= 2 ? 46 : 24;
     }
@@ -226,7 +416,7 @@ export function planRivalTurn(
       ),
     );
     const jitter = localRng.nextFloat() * 2;
-    const score = priority + target.alloyIncome - defensePower * 0.4 + jitter;
+    const score = priority + target.metalIncome - defensePower * 0.4 + jitter;
     targetCandidates.push({ target, score });
   }
 
@@ -252,7 +442,7 @@ export function planRivalTurn(
 
   for (const { target } of targetCandidates) {
     const defensePower =
-      config.defenseTierPower[target.defenseTier] +
+      getNodeEffectiveStaticPower(target, config) +
       sumFleetPower(target.fleet) +
       sumDepartingOwnerPower(state, target.id, target.owner);
     const requiredPower = Math.max(

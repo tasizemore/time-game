@@ -116,6 +116,7 @@ export function mountTacticalDebugApp(): void {
       selectedUnitIds: input.getSelectedUnitIds(),
       dragBox: input.getDragBox(),
       attackMoveMode: input.isAttackMoveMode(),
+      hoveredHardpoint: input.getHoveredHardpoint(),
     });
   }
 
